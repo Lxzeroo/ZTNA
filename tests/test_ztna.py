@@ -31,6 +31,7 @@ sys.path.insert(0, PROJECT_ROOT)
 
 # Short TTL so the token-expiry test doesn't need to sleep long.
 os.environ.setdefault("ZTNA_TOKEN_TTL_SECONDS", "3")
+print("TEST TOKEN TTL:", os.environ.get("ZTNA_TOKEN_TTL_SECONDS"))
 
 import requests
 import urllib3
@@ -38,12 +39,20 @@ urllib3.disable_warnings()
 
 from common.totp import current_totp
 from common.tls_utils import scheme as _tls_scheme
-from common.config import GATEWAY_CLIENT_CERT_CN, RESOURCES, CA_CERT_PATH
+from common.config import (
+    IDP_HOST,
+    IDP_PORT,
+    GATEWAY_HOST,
+    GATEWAY_PORT,
+    GATEWAY_CLIENT_CERT_CN,
+    RESOURCES,
+    CA_CERT_PATH,
+)
 from idp.users_db import USERS
 
 _SCHEME = _tls_scheme()
-IDP_URL = f"{_SCHEME}://127.0.0.1:9000"
-GATEWAY_URL = f"{_SCHEME}://127.0.0.1:9200"
+IDP_URL = f"{_SCHEME}://{IDP_HOST}:{IDP_PORT}"
+GATEWAY_URL = f"{_SCHEME}://{GATEWAY_HOST}:{GATEWAY_PORT}"
 
 _procs = {}
 _gateway_client_cert = None  # (cert_path, key_path), built once services can generate it
@@ -254,6 +263,8 @@ class TestTokenIntegrityAndContinuousVerification(unittest.TestCase):
         _, signature = enroll_and_sign(device_id)
         token = login("bob", "Manager#2026", 95, device_id=device_id,
                        attestation_signature=signature).json()["access_token"]
+
+        
         r1 = access("finance-app", token)
         self.assertEqual(r1.status_code, 200)
 
