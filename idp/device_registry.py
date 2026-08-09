@@ -94,13 +94,20 @@ def key_thumbprint(public_key_pem: str) -> str:
     return hashlib.sha256(der).hexdigest()
 
 
-def register_device(device_id: str, public_key_pem: str) -> dict:
+def register_device(device_id: str, public_key_pem: str, hardware_backed: bool = False) -> dict:
     """Enroll (or re-enroll) a device. Returns the stored record.
 
     Re-enrolling an already-approved device with a DIFFERENT key forces it
     back to pending. Otherwise device rotation would be a free bypass of
     approval: enroll honestly, get approved, then swap in a key of your
     choosing.
+
+    `hardware_backed` (GAP-02): whether the agent reported this device's
+    attestation key as TPM-backed vs. a software fallback. Like the rest of
+    device_posture.py's self-reported fields (GAP-01), this is still
+    client-asserted, not independently verified by the IdP -- storing it
+    only lets policy (pdp/policy_engine.py's `require_hardware_attestation`)
+    require it, it does not by itself close the trust gap GAP-01 describes.
     """
     thumbprint = key_thumbprint(public_key_pem)
     store = get_backend()
@@ -111,6 +118,7 @@ def register_device(device_id: str, public_key_pem: str) -> dict:
 
         if existing and existing.get("thumbprint") == thumbprint:
             existing["last_enrolled_at"] = now
+            existing["hardware_backed"] = bool(hardware_backed)
             store.set(NAMESPACE, device_id, existing)
             return existing
 
@@ -123,6 +131,7 @@ def register_device(device_id: str, public_key_pem: str) -> dict:
             "public_key_pem": public_key_pem,
             "thumbprint": thumbprint,
             "status": status,
+            "hardware_backed": bool(hardware_backed),
             "enrolled_at": now,
             "last_enrolled_at": now,
             "approved_at": now if status == STATUS_APPROVED else None,

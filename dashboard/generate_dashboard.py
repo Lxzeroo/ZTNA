@@ -5,11 +5,13 @@ no external CDN, no server required, just open the file in a browser.
 Run after generating some traffic:
     python -m dashboard.generate_dashboard
 """
+import argparse
 import html
 import json
 import os
 import sys
 import time
+import webbrowser
 from collections import Counter, defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -165,12 +167,37 @@ def build_html(events):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--open", action="store_true",
+                         help="Open the generated dashboard in the default browser "
+                              "immediately after writing it.")
+    args = parser.parse_args()
+
     events = load_events()
     out = build_html(events)
     os.makedirs(os.path.dirname(OUT_PATH), exist_ok=True)
     with open(OUT_PATH, "w", encoding="utf-8") as f:
         f.write(out)
-    print(f"Dashboard written to {OUT_PATH} ({len(events)} events)")
+
+    abs_path = os.path.abspath(OUT_PATH)
+    file_url = "file://" + abs_path.replace(os.sep, "/")
+    print(f"Dashboard written to {abs_path} ({len(events)} events)")
+    if events:
+        print(f"Open it here: {file_url}")
+    else:
+        # BUG-05: the most common cause of "dashboard doesn't load" reports
+        # was opening this file before any traffic exists (fresh clone --
+        # dashboard.html is git-ignored and only produced by this script).
+        # A near-empty page with no data cards can look broken; make the
+        # cause explicit instead of leaving the person to guess.
+        print("No access-log events found yet, so the dashboard will look "
+              "empty. Run the client agent or `python -m unittest "
+              "tests.test_ztna` first to generate traffic, then rerun this "
+              "command.")
+        print(f"Open it here anyway: {file_url}")
+
+    if args.open:
+        webbrowser.open(file_url)
 
 
 if __name__ == "__main__":

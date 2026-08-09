@@ -24,11 +24,11 @@ from common import token_store
 
 
 def issue_token(username: str, role: str, device_id: str, device_trust_score: int,
-                 attested: bool = False, cnf_jkt: str = None,
+                 attested: bool = False, hardware_backed: bool = False, cnf_jkt: str = None,
                  auth_time: int = None, amr: list = None) -> dict:
     """Mint a short-lived access token.
 
-    Three claims added in the production-readiness revision:
+    Four claims added in the production-readiness revision:
 
     `cnf`       RFC 7800 confirmation. Pins the token to the thumbprint of
                 the device key that must sign a per-request proof
@@ -45,6 +45,12 @@ def issue_token(username: str, role: str, device_id: str, device_trust_score: in
     `amr`       Authentication methods used ("pwd", "otp", "device"). Lets a
                 policy require *how* someone authenticated, not just that
                 they did.
+
+    `hardware_backed` (GAP-02) Whether this session's device attestation
+                came from a TPM-backed key rather than a software fallback.
+                Lets a resource's policy set `require_hardware_attestation`
+                to demand the stronger guarantee instead of treating every
+                attested login the same way.
     """
     now = int(time.time())
     jti = uuid.uuid4().hex
@@ -55,6 +61,7 @@ def issue_token(username: str, role: str, device_id: str, device_trust_score: in
         "device_id": device_id,
         "device_trust_score": device_trust_score,
         "attested": bool(attested),
+        "hardware_backed": bool(hardware_backed),
         "iat": now,
         "auth_time": int(auth_time if auth_time is not None else now),
         "amr": amr or ["pwd", "otp"],

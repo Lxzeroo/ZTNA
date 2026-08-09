@@ -133,7 +133,7 @@ class JSONRequestHandler(BaseHTTPRequestHandler):
     """
 
     routes = {}          # {("GET", "/access/{resource}"): "handle_access"}
-    server_version = "PyZTNA/2.1"
+    server_version = "PyZTNA/2.1.1"
     service_state = None  # injected by serve()
 
     def log_message(self, fmt, *args):

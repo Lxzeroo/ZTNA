@@ -55,11 +55,12 @@ class IdPHandler(JSONRequestHandler):
         client_ip = self.client_address[0]
         device_id = body.get("device_id", "")
         public_key_pem = body.get("public_key_pem", "")
+        hardware_backed = bool(body.get("hardware_backed", False))
         if not device_id or not public_key_pem:
             return 400, {"error": "device_id_and_public_key_required"}
 
         try:
-            record = device_registry.register_device(device_id, public_key_pem)
+            record = device_registry.register_device(device_id, public_key_pem, hardware_backed)
         except ValueError as e:
             # Malformed key material -- reject rather than storing something
             # unusable that fails confusingly at attestation time instead.
@@ -148,8 +149,16 @@ class IdPHandler(JSONRequestHandler):
 
         # 4) Optional cryptographic attestation.
         attested = False
+        hardware_backed = False
         if attestation_signature:
             attested = device_registry.verify_and_consume(device_id, attestation_signature)
+            if attested:
+                # GAP-02: surface whether THIS attestation came from a
+                # TPM-backed key vs. a software fallback, so policy can
+                # require the former for sensitive resources instead of
+                # treating every attested login as equally strong.
+                device_record = device_registry.get_device(device_id)
+                hardware_backed = bool(device_record and device_record.get("hardware_backed"))
 
         # 5) Token binding: pin the token to this device's key, but only if
         #    the device is enrolled AND approved. Binding a token to a key
@@ -172,6 +181,7 @@ class IdPHandler(JSONRequestHandler):
             device_id=device_id,
             device_trust_score=int(device_trust_score),
             attested=attested,
+            hardware_backed=hardware_backed,
             cnf_jkt=cnf_jkt,
             amr=amr,
         )

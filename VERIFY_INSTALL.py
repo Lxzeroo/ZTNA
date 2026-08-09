@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Self-check that this copy of PyZTNA is the complete, correctly-wired
-v2.1.0 tree -- not a partially-updated one.
+v2.1.1 tree -- not a partially-updated one.
 
 This exists because a previous packaging mistake left the new modules in
 place while every *modified* file stayed at its pre-hardening version. The
@@ -36,7 +36,7 @@ CHECKS = [
     ("agent/device_attestation.py", "_debug(", "Attestation failures are diagnosable"),
     ("agent/device_posture.py", "fdesetup", "Posture checks cover macOS"),
     ("agent/device_posture.py", "cryptsetup", "Posture checks cover Linux"),
-    ("common/http_utils.py", "PyZTNA/2.1", "Server version string is current"),
+    ("common/http_utils.py", "PyZTNA/2.1.1", "Server version string is current"),
     # --- production-readiness pass (docs/PRODUCTION_READINESS.md) ---
     ("common/jwt_utils.py", "auth_time", "Tokens carry auth_time for step-up policy"),
     ("common/jwt_utils.py", "cnf_jkt", "Tokens can be bound to a device key"),
@@ -102,7 +102,7 @@ def main():
         print("Re-copy the full project folder rather than individual files.")
         sys.exit(1)
 
-    print(f"OK -- all {total} checks passed. This is a complete, correctly-wired v2.1.0 tree.")
+    print(f"OK -- all {total} checks passed. This is a complete, correctly-wired v2.1.1 tree.")
     print("\nNext: python -m unittest tests.test_ztna -v      (expect 52 tests, OK)")
     sys.exit(0)
 

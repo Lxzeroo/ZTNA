@@ -131,9 +131,66 @@ def _cert_expiry_findings(path, label):
     return findings
 
 
+
+# (module, pip requirement) pairs. Every one of these is already pinned in
+# requirements.txt -- this check exists for the case where a fresh
+# environment simply never ran `pip install -r requirements.txt`, or ran it
+# against the wrong interpreter (e.g. a venv that wasn't activated). Without
+# this, the failure mode was a raw ModuleNotFoundError deep inside whichever
+# call path happened to import the package first (bcrypt showed up this way
+# during password hashing), which is confusing for a first-time setup.
+_REQUIRED_MODULES = [
+    ("jwt", "PyJWT==2.3.0"),
+    ("bcrypt", "bcrypt==4.*"),
+    ("requests", "requests==2.*"),
+    ("psutil", "psutil==5.*"),
+    ("cryptography", "cryptography==43.*"),
+]
+
+
+def _dependency_findings():
+    findings = []
+    missing = []
+    for module_name, requirement in _REQUIRED_MODULES:
+        try:
+            __import__(module_name)
+        except ImportError:
+            missing.append(requirement)
+    if missing:
+        findings.append(_finding(
+            ERROR, "missing_dependencies",
+            "The following required packages are not installed in this "
+            "interpreter: " + ", ".join(missing),
+            f"Run: {sys.executable} -m pip install -r requirements.txt "
+            "(and double-check you're running the same interpreter/venv "
+            "you installed into).",
+        ))
+    return findings
+
+
 def collect_findings(service: str):
     """Run every applicable check. Returns a list of findings."""
     findings = []
+    findings.extend(_dependency_findings())
+
+    # --- GAP-13: demo credentials still at shipped defaults ---
+    if service == "idp":
+        try:
+            from idp.users_db import DEFAULT_CREDENTIAL_USERS
+        except ImportError:
+            DEFAULT_CREDENTIAL_USERS = []
+        if DEFAULT_CREDENTIAL_USERS:
+            findings.append(_finding(
+                WARN, "demo_credentials_in_use",
+                "These demo accounts are still on their shipped default "
+                "password/TOTP secret: " + ", ".join(sorted(DEFAULT_CREDENTIAL_USERS)) +
+                ". Fine for the classroom demo; a real deployment must not "
+                "reuse them.",
+                "Set ZTNA_DEMO_PASSWORD_<USERNAME> and "
+                "ZTNA_DEMO_TOTP_SECRET_<USERNAME> env vars per account "
+                "before deploying outside a controlled demo.",
+            ))
+
     needs_private_key = service in ("idp",)
     needs_public_key = service in ("idp", "gateway")
 
