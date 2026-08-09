@@ -33,10 +33,11 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import requests
-import urllib3
-urllib3.disable_warnings()
+# BUG-02 fix: requests now verifies against the internal CA (_VERIFY below)
+# on every call in this module, so urllib3's InsecureRequestWarning
+# suppression is no longer needed.
 
-from common.config import IDP_HOST, IDP_PORT, GATEWAY_HOST, GATEWAY_PORT
+from common.config import IDP_HOST, IDP_PORT, GATEWAY_HOST, GATEWAY_PORT, CA_CERT_PATH
 from common.totp import current_totp
 from common.tls_utils import scheme as _tls_scheme
 from common import token_binding
@@ -46,6 +47,11 @@ from agent import device_attestation
 _SCHEME = _tls_scheme()
 IDP_URL = f"{_SCHEME}://{IDP_HOST}:{IDP_PORT}"
 GATEWAY_URL = f"{_SCHEME}://{GATEWAY_HOST}:{GATEWAY_PORT}"
+# BUG-02 (bug/gap report) applied here too, not just in the test suite:
+# verify against the project's internal CA instead of skipping certificate
+# verification. scheme() is always "https" (see common/tls_utils.py), so
+# CA_CERT_PATH is always available by the time this runs.
+_VERIFY = CA_CERT_PATH
 
 
 def _demo_secret_lookup(username: str) -> str:
@@ -70,7 +76,8 @@ def _do_attestation(device_id: str):
         enroll_resp = requests.post(f"{IDP_URL}/enroll", json={
             "device_id": device_id,
             "public_key_pem": enroll_info["public_key_pem"],
-        }, verify=False, timeout=5)
+            "hardware_backed": enroll_info["hardware_backed"],
+        }, verify=_VERIFY, timeout=5)
 
         # 202 = enrolled but awaiting administrator approval. Say so plainly
         # and print the exact command needed, rather than letting the user
@@ -86,7 +93,7 @@ def _do_attestation(device_id: str):
             return None
 
         chal = requests.post(f"{IDP_URL}/challenge", json={"device_id": device_id},
-                              verify=False, timeout=5)
+                              verify=_VERIFY, timeout=5)
         if chal.status_code != 200:
             print(f"[agent] attestation challenge failed: {chal.status_code} {chal.text} "
                   f"-- continuing without attestation")
@@ -123,7 +130,7 @@ def authenticate(username: str, password: str, demo: bool, simulate_compromised:
         "device_trust_score": posture["score"],
         "device_id": device_id,
         "attestation_signature": attestation_signature,
-    }, verify=False, timeout=5)
+    }, verify=_VERIFY, timeout=5)
 
     if resp.status_code != 200:
         print(f"[agent] AUTH FAILED: {resp.status_code} {resp.json()}")
@@ -192,7 +199,7 @@ def request_resource(resource: str, token: str):
     path = f"/access/{resource}"
     headers = {"Authorization": f"Bearer {token}"}
     headers.update(_build_device_proof(_decode_claims_unverified(token), "GET", path))
-    resp = requests.get(f"{GATEWAY_URL}{path}", headers=headers, verify=False, timeout=5)
+    resp = requests.get(f"{GATEWAY_URL}{path}", headers=headers, verify=_VERIFY, timeout=5)
     return resp.status_code, resp.json()
 
 

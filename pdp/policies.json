@@ -14,6 +14,8 @@
       "min_device_trust": 80,
       "require_attestation": true,
       "require_mtls": true,
+      "require_hardware_attestation": false,
+      "_require_hardware_attestation_note": "GAP-02 (bug/gap report): set true to demand the device's attestation key be TPM-backed, not a software fallback (agent/device_attestation.py). Off by default here because this classroom demo mostly runs without real TPM hardware -- turning it on with no TPM available would lock every device out of finance-app. See docs/DEVICE_ATTESTATION.md before enabling on real hardware.",
       "business_hours_only": false,
       "max_auth_age_seconds": 300,
       "_max_auth_age_note": "Step-up: the user must have authenticated within the last 5 minutes to reach this high-sensitivity resource, regardless of whether their token is still unexpired. Set to null or remove to disable. See pdp/policy_engine.py.",

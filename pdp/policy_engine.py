@@ -104,6 +104,15 @@ def evaluate(claims: dict, resource_name: str) -> tuple:
     if resource.get("require_attestation") and not claims.get("attested"):
         return False, "attestation_required"
 
+    # GAP-02: a resource can demand TPM-backed attestation specifically,
+    # not just "attested at all" -- software-fallback keys are less
+    # resistant to compromise than hardware-backed ones. Only meaningful
+    # alongside require_attestation; checked as its own step so the denial
+    # reason distinguishes "not attested" from "attested, but not
+    # hardware-backed".
+    if resource.get("require_hardware_attestation") and not claims.get("hardware_backed"):
+        return False, "hardware_attestation_required"
+
     # Step-up authentication (production-readiness revision).
     #
     # Distinct from token expiry. A token can be freshly minted -- valid

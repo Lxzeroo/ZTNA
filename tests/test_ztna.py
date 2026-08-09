@@ -35,8 +35,12 @@ sys.path.insert(0, PROJECT_ROOT)
 os.environ.setdefault("ZTNA_TOKEN_TTL_SECONDS", "3")
 
 import requests
-import urllib3
-urllib3.disable_warnings()
+# NOTE (BUG-02 fix): requests now verifies the server certificate against
+# the project's internal CA (CA_CERT_PATH, see below) on every call in this
+# suite instead of passing verify=False. urllib3.disable_warnings() is no
+# longer needed -- if a genuine InsecureRequestWarning appears again it
+# means a request slipped back to unverified TLS and should be fixed, not
+# silenced.
 
 from common.totp import current_totp
 from common.tls_utils import scheme as _tls_scheme
@@ -130,7 +134,7 @@ def _dump_service_logs():
 def _wait_ready_idp_gateway(url, tries=40):
     for _ in range(tries):
         try:
-            r = requests.get(url, verify=False, timeout=1)
+            r = requests.get(url, verify=CA_CERT_PATH, timeout=1)
             if r.status_code == 200:
                 return True
         except Exception:
@@ -148,7 +152,7 @@ def _wait_ready_resource(host, port, tries=40):
     url = f"https://{host}:{port}/health"
     for _ in range(tries):
         try:
-            r = requests.get(url, verify=False, cert=(cert_path, key_path), timeout=1)
+            r = requests.get(url, verify=CA_CERT_PATH, cert=(cert_path, key_path), timeout=1)
             if r.status_code == 200:
                 return True
         except Exception:
@@ -263,7 +267,7 @@ def login(username, password, device_trust_score, otp=None, device_id=None, atte
         body["device_id"] = device_id
     if attestation_signature is not None:
         body["attestation_signature"] = attestation_signature
-    return requests.post(f"{IDP_URL}/login", json=body, verify=False, timeout=5)
+    return requests.post(f"{IDP_URL}/login", json=body, verify=CA_CERT_PATH, timeout=5)
 
 
 def enroll_only(device_id):
@@ -277,7 +281,8 @@ def enroll_only(device_id):
     info = device_attestation.ensure_enrolled(device_id)
     resp = requests.post(f"{IDP_URL}/enroll", json={
         "device_id": device_id, "public_key_pem": info["public_key_pem"],
-    }, verify=False, timeout=5)
+        "hardware_backed": info["hardware_backed"],
+    }, verify=CA_CERT_PATH, timeout=5)
     return info, resp
 
 
@@ -305,7 +310,7 @@ def enroll_and_sign(device_id, do_approve=True):
     if do_approve:
         approve(device_id)
     chal = requests.post(f"{IDP_URL}/challenge", json={"device_id": device_id},
-                          verify=False, timeout=5).json()
+                          verify=CA_CERT_PATH, timeout=5).json()
     sig = device_attestation.sign_nonce(device_id, chal["nonce"], info["hardware_backed"])
     return info["public_key_pem"], sig
 
@@ -347,7 +352,7 @@ def access(resource, token, with_proof=True):
     path = f"/access/{resource}"
     if token and with_proof:
         headers.update(device_proof_headers(token, "GET", path))
-    return requests.get(f"{GATEWAY_URL}{path}", headers=headers, verify=False, timeout=5)
+    return requests.get(f"{GATEWAY_URL}{path}", headers=headers, verify=CA_CERT_PATH, timeout=5)
 
 
 class TestAuthentication(unittest.TestCase):
@@ -742,7 +747,7 @@ class TestDeviceApproval(unittest.TestCase):
         device_id = f"test-unapproved-{id(self)}"
         info, _ = enroll_only(device_id)  # deliberately NOT approved
         chal = requests.post(f"{IDP_URL}/challenge", json={"device_id": device_id},
-                              verify=False, timeout=5).json()
+                              verify=CA_CERT_PATH, timeout=5).json()
         sig = device_attestation.sign_nonce(device_id, chal["nonce"], info["hardware_backed"])
         resp = login("bob", "Manager#2026", 95, device_id=device_id,
                      attestation_signature=sig)
@@ -755,7 +760,7 @@ class TestDeviceApproval(unittest.TestCase):
         device_id = f"test-unapproved-gate-{id(self)}"
         info, _ = enroll_only(device_id)
         chal = requests.post(f"{IDP_URL}/challenge", json={"device_id": device_id},
-                              verify=False, timeout=5).json()
+                              verify=CA_CERT_PATH, timeout=5).json()
         sig = device_attestation.sign_nonce(device_id, chal["nonce"], info["hardware_backed"])
         token = login("bob", "Manager#2026", 95, device_id=device_id,
                       attestation_signature=sig).json()["access_token"]
@@ -786,7 +791,7 @@ class TestDeviceApproval(unittest.TestCase):
             serialization.PublicFormat.SubjectPublicKeyInfo).decode()
         requests.post(f"{IDP_URL}/enroll", json={
             "device_id": device_id, "public_key_pem": attacker_pem,
-        }, verify=False, timeout=5)
+        }, verify=CA_CERT_PATH, timeout=5)
 
         self.assertFalse(device_registry.is_approved(device_id),
                          "swapping the key must force re-approval")
@@ -827,11 +832,11 @@ class TestTokenBinding(unittest.TestCase):
         headers.update(device_proof_headers(token, "GET", "/access/finance-app"))
 
         first = requests.get(f"{GATEWAY_URL}/access/finance-app", headers=headers,
-                             verify=False, timeout=5)
+                             verify=CA_CERT_PATH, timeout=5)
         self.assertEqual(first.status_code, 200)
 
         replayed = requests.get(f"{GATEWAY_URL}/access/finance-app", headers=headers,
-                                verify=False, timeout=5)
+                                verify=CA_CERT_PATH, timeout=5)
         self.assertEqual(replayed.status_code, 401)
         self.assertEqual(replayed.json()["error"], "device_proof_replayed")
 
@@ -844,7 +849,7 @@ class TestTokenBinding(unittest.TestCase):
         headers = {"Authorization": f"Bearer {token}"}
         headers.update(device_proof_headers(token, "GET", "/access/docs-app"))
         r = requests.get(f"{GATEWAY_URL}/access/finance-app", headers=headers,
-                         verify=False, timeout=5)
+                         verify=CA_CERT_PATH, timeout=5)
         self.assertEqual(r.status_code, 401)
         self.assertEqual(r.json()["error"], "device_proof_wrong_request")
 
@@ -899,16 +904,65 @@ class TestStepUpAuthentication(unittest.TestCase):
         self.assertIn("insufficient_auth_method", reason)
 
 
+class TestHardwareAttestationPolicy(unittest.TestCase):
+    """GAP-02 (bug/gap report): a resource can require TPM-backed
+    attestation specifically, not just "attested at all"."""
+
+    def test_attested_but_software_backed_is_denied_when_hardware_required(self):
+        from pdp import policy_engine as pe
+        original = dict(pe._policy_cache)
+        try:
+            pe._policy_cache["finance-app"] = {**original["finance-app"],
+                                                "require_hardware_attestation": True}
+            claims = {
+                "role": "finance_manager", "device_trust_score": 95,
+                "attested": True, "hardware_backed": False,
+                "auth_time": int(time.time()), "amr": ["pwd", "otp", "device"],
+            }
+            allow, reason = pe.evaluate(claims, "finance-app")
+            self.assertFalse(allow)
+            self.assertEqual(reason, "hardware_attestation_required")
+        finally:
+            pe._policy_cache = original
+
+    def test_hardware_backed_attestation_passes_when_required(self):
+        from pdp import policy_engine as pe
+        original = dict(pe._policy_cache)
+        try:
+            pe._policy_cache["finance-app"] = {**original["finance-app"],
+                                                "require_hardware_attestation": True}
+            claims = {
+                "role": "finance_manager", "device_trust_score": 95,
+                "attested": True, "hardware_backed": True,
+                "auth_time": int(time.time()), "amr": ["pwd", "otp", "device"],
+            }
+            allow, reason = pe.evaluate(claims, "finance-app")
+            self.assertTrue(allow, reason)
+        finally:
+            pe._policy_cache = original
+
+    def test_login_token_carries_hardware_backed_claim(self):
+        """A software-fallback device (this sandbox has no real TPM -- see
+        docs/DEVICE_ATTESTATION.md) should get hardware_backed=False, not
+        an absent claim, so policy can rely on it always being present."""
+        device_id = f"test-hw-claim-{id(self)}"
+        _, signature = enroll_and_sign(device_id)
+        claims = login("bob", "Manager#2026", 95, device_id=device_id,
+                        attestation_signature=signature).json()["claims"]
+        self.assertIn("hardware_backed", claims)
+        self.assertFalse(claims["hardware_backed"])  # sandbox has no TPM
+
+
 class TestOperationalEndpoints(unittest.TestCase):
 
     def test_health_endpoint_reports_liveness(self):
         for url in (IDP_URL, GATEWAY_URL):
-            r = requests.get(f"{url}/health", verify=False, timeout=5)
+            r = requests.get(f"{url}/health", verify=CA_CERT_PATH, timeout=5)
             self.assertEqual(r.status_code, 200)
             self.assertEqual(r.json()["status"], "ok")
 
     def test_ready_endpoint_reports_dependency_state(self):
-        r = requests.get(f"{GATEWAY_URL}/ready", verify=False, timeout=5)
+        r = requests.get(f"{GATEWAY_URL}/ready", verify=CA_CERT_PATH, timeout=5)
         self.assertIn(r.status_code, (200, 503))
         body = r.json()
         self.assertIn("checks", body)
@@ -918,17 +972,46 @@ class TestOperationalEndpoints(unittest.TestCase):
         from common.config import CORRELATION_HEADER
         sent = "test-correlation-abc123"
         r = requests.get(f"{GATEWAY_URL}/health", headers={CORRELATION_HEADER: sent},
-                         verify=False, timeout=5)
+                         verify=CA_CERT_PATH, timeout=5)
         self.assertEqual(r.headers.get(CORRELATION_HEADER), sent)
 
     def test_correlation_id_is_generated_when_absent(self):
         from common.config import CORRELATION_HEADER
-        r = requests.get(f"{GATEWAY_URL}/health", verify=False, timeout=5)
+        r = requests.get(f"{GATEWAY_URL}/health", verify=CA_CERT_PATH, timeout=5)
         generated = r.headers.get(CORRELATION_HEADER)
         self.assertTrue(generated and generated != "-")
 
 
-class TestStorageBackend(unittest.TestCase):
+class TestDemoCredentialOverride(unittest.TestCase):
+    """GAP-13 (bug/gap report): demo passwords/TOTP secrets must be
+    overridable via env vars, and preflight must flag accounts still on
+    shipped defaults, rather than this file's hardcoded values being the
+    only option."""
+
+    def test_password_override_env_var_changes_effective_password(self):
+        import importlib
+        import bcrypt as _bcrypt
+
+        os.environ["ZTNA_DEMO_PASSWORD_ALICE"] = "Different#Pass1"
+        try:
+            from idp import users_db
+            importlib.reload(users_db)
+            self.assertTrue(_bcrypt.checkpw(
+                b"Different#Pass1", users_db.USERS["alice"]["password_hash"]))
+            self.assertNotIn("alice", users_db.DEFAULT_CREDENTIAL_USERS)
+        finally:
+            del os.environ["ZTNA_DEMO_PASSWORD_ALICE"]
+            importlib.reload(users_db)  # restore defaults for later tests
+
+    def test_default_credential_users_lists_unoverridden_accounts(self):
+        from idp import users_db
+        # None of this process's env vars are set, so every shipped demo
+        # account should still show up as "on its default".
+        self.assertEqual(set(users_db.DEFAULT_CREDENTIAL_USERS),
+                          {"alice", "bob", "carol", "admin"})
+
+
+
 
     def test_file_backend_round_trip_and_health(self):
         import tempfile

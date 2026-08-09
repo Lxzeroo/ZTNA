@@ -213,6 +213,7 @@ def issue_cert(name: str, dns_names=None, is_client: bool = False, extra_sans=No
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
         .add_extension(x509.SubjectAlternativeName(san_entries), critical=False)
         .add_extension(x509.ExtendedKeyUsage([eku]), critical=False)
+        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), critical=False)
         .add_extension(x509.KeyUsage(
             digital_signature=True, key_encipherment=True, content_commitment=False,
             data_encipherment=False, key_agreement=False, key_cert_sign=False,
