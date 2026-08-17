@@ -159,6 +159,94 @@ limiting beyond the application-level login lockout.
 front door, adding request-size limits and IP-based rate limiting in
 addition to (not instead of) the IdP's own per-username lockout.
 
+## Measured-boot attestation and signed posture pass (device-trust revision)
+
+Closes README limitation #1 -- the device trust score was self-reported by
+the agent. Two independent fixes, same format as above.
+
+**Default posture, stated explicitly:** both mechanisms are ON globally by
+default (`ZTNA_BOOT_INTEGRITY` / `ZTNA_SIGNED_POSTURE` default 1 -- they
+only ever strengthen a login: an unverifiable report behaves exactly like
+the pre-feature plain score), while ENFORCEMENT is opt-in per resource via
+`require_boot_integrity` / `require_signed_posture` in `pdp/policies.json`
+(default false, since CI/dev hosts lack TPMs). Machinery on, policy
+per-app -- not "protection off by default".
+
+**One load-bearing ordering:** in `idp/idp_server.py::handle_login` the
+signed-posture and PCR-quote checks run BEFORE the consuming attestation
+check. There is one challenge nonce and three consumers; the consuming
+check must run last, or a later verification failure would find its nonce
+already burned (and a replayed old report/quote fails precisely because
+its nonce is no longer outstanding). Commented at the call site -- do not
+reorder in a refactor.
+
+### 11. Boot-chain integrity is now verified, not assumed
+
+**Was:** the only device-state signal was the agent's own posture score,
+measured by the same untrusted endpoint it described. Anything in control
+of the endpoint could claim "healthy", and boot-time software state was
+completely unverified.
+
+**Now:** the agent reads TPM PCRs 0-7 -- values written by firmware and
+the boot chain BEFORE the agent process exists, and unwritable from user
+mode -- via the Windows TBS API through ctypes or Linux's
+`/sys/kernel/security/tpm0/pcrs` (no new dependencies, no TSS library;
+`agent/device_attestation.py::read_pcrs`). The values are serialized with
+the login's single-use challenge nonce and a timestamp and signed with the
+ENROLLED device key (`build_pcr_quote`). The IdP captures a reference
+quote at enrollment (`common/tpm_quote.py`, storage namespace
+`pcr_references`) and, at each login, classifies the incoming quote
+against it -- `verified | mismatch | unavailable | invalid_signature` --
+baked into the token's `boot_integrity` claim. A resource sets
+`require_boot_integrity` in `pdp/policies.json` to deny on any
+non-verified value: an independent deny point that fires regardless of
+the reported posture score.
+
+**Honest scope:** the PCR values are READ BY THE AGENT and signed with the
+device key -- this is not a TPM2_Quote signed inside the TPM with an AK
+certificate chain, and a fully compromised kernel could feed the agent
+whatever values it wants (that residual gap is the external-attestation /
+EDR-MDM axis, still future work). The enrollment-time reference capture
+is trust-on-first-use by construction; device approval
+(`ZTNA_REQUIRE_DEVICE_APPROVAL`) is the compensating control. Comparison
+is exact-match and fail-closed: a legitimate firmware/OS update produces
+`mismatch` until the device re-enrolls (the documented re-baseline).
+
+**Verify:** `tests/test_ztna.py::TestBootIntegrity`; on real hardware:
+`python -c "from agent.device_attestation import read_pcrs; print(read_pcrs())"`
+then a `--demo` login showing `boot_integrity=verified`, and
+`python -m tools.manage_devices --list` showing `yes (0d)` in BOOT REF.
+The PCR-read path was verified on this machine's TPM 2.0 (Windows 11,
+non-elevated process) on 2026-08-17.
+
+### 12. Runtime posture report is now signed and replay-protected
+
+**Was:** the posture score travelled as a plain self-reported integer in
+the `/login` body -- forgeable and replayable by anyone.
+
+**Now:** the report (score + per-check details) is signed with the
+enrolled device key and bound to the IdP's single-use, server-issued
+challenge nonce (`common/signed_posture.py`; mirrors
+`common/token_binding.py`'s canonical-payload pattern). The IdP verifies
+the nonce is this login's outstanding challenge and the signature against
+the registered key, bakes `posture_verified` into the token, and uses the
+REPORT's score whenever it verifies. A resource sets
+`require_signed_posture` in `pdp/policies.json` to reject logins whose
+score was not signed. An old report cannot be replayed: its nonce is
+consumed with the login it was issued for. `--simulate-compromised` still
+works because the compromised report is still VALIDLY signed -- it tests
+policy, not signature validity.
+
+**Honest scope:** authenticity and freshness are now verifiable, but the
+CONTENT is still self-measured by the agent -- a fully compromised
+endpoint can still sign a report describing whatever fiction it likes.
+The remaining true fix is external attestation (EDR/MDM federation),
+explicitly out of scope for this pass.
+
+**Verify:** `tests/test_ztna.py::TestSignedPosture`, including the
+end-to-end simulated-compromise case (validly signed, denied on
+`insufficient_device_trust`).
+
 ## Explicitly NOT addressed in this pass (named, not silently skipped)
 
 - **TOFU device enrollment** (`idp/device_registry.py`): first enrollment
@@ -183,11 +271,23 @@ addition to (not instead of) the IdP's own per-username lockout.
   was verified on real AMD fTPM 2.0 hardware on 2026-08-02, which also
   uncovered a .NET API-compatibility bug that had been silently degrading
   it to a software key. See `docs/DEVICE_ATTESTATION.md` Section 4.)
+- **Full TPM2_Quote with an AK certificate chain**: this pass's
+  measured-boot check is a pragmatic stand-in -- PCRs read by the agent
+  and signed with the enrolled device key. A quote signed INSIDE the TPM
+  by a restricted attestation key, with an AK certificate chain back to
+  the TPM manufacturer, remains future work (see
+  `docs/DEVICE_ATTESTATION.md` Section 7).
+- **External posture verification (EDR/MDM federation)**: the posture
+  report is now signed and replay-protected, but its CONTENT is still
+  self-measured by the agent. Only an external attestor (MDM, EDR, a
+  hardware root outside the endpoint) can close that residual gap --
+  explicitly out of scope for this pass.
 
 ## Updated test count
 
-The original suite was 19 tests (`docs/TEST_RESULTS.md`). This revision
-adds tests for RS256 tokens, revocation, rate limiting, audit-log
-integrity, policy externalization, and mTLS isolation -- see
+The original suite was 19 tests (`docs/TEST_RESULTS.md`). The hardening
+revision raised it to 39 (`docs/TEST_RESULTS_HARDENED.md`), the
+production-readiness pass to 57, and this device-trust pass adds
+`TestBootIntegrity` and `TestSignedPosture` for a total of 73 -- see
 `tests/test_ztna.py` for the current full list and
-`docs/TEST_RESULTS_HARDENED.md` for a captured run from this sandbox.
+`docs/TEST_RESULTS_CURRENT.md` for the most recent captured run.

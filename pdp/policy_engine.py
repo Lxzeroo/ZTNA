@@ -22,7 +22,8 @@ import os
 import time
 import threading
 
-from common.config import RESOURCES, ROLE_LEVELS, POLICIES_FILE, STEP_UP_ENABLED
+from common.config import (RESOURCES, ROLE_LEVELS, POLICIES_FILE, STEP_UP_ENABLED,
+                            BOOT_INTEGRITY_ENABLED, SIGNED_POSTURE_ENABLED)
 
 _lock = threading.Lock()
 _policy_cache = {}
@@ -94,6 +95,14 @@ def evaluate(claims: dict, resource_name: str) -> tuple:
             f"needs>={resource['min_role_level']})"
         )
 
+    # Device-trust revision: a resource may demand that the posture score
+    # came from a signature-verified, nonce-fresh signed report rather than
+    # the plain self-reported field. Checked before the score itself --
+    # an unverified score is untrusted, so how big it is is irrelevant.
+    if (resource.get("require_signed_posture") and SIGNED_POSTURE_ENABLED
+            and not claims.get("posture_verified")):
+        return False, "signed_posture_required"
+
     trust = claims.get("device_trust_score", 0)
     if not isinstance(trust, (int, float)) or trust < resource["min_device_trust"]:
         return False, (
@@ -112,6 +121,25 @@ def evaluate(claims: dict, resource_name: str) -> tuple:
     # hardware-backed".
     if resource.get("require_hardware_attestation") and not claims.get("hardware_backed"):
         return False, "hardware_attestation_required"
+
+    # Device-trust revision: measured-boot integrity, verified by the IdP
+    # from a signed PCR quote against the reference captured at enrollment
+    # (common/tpm_quote.py). An independent deny point -- a failed boot
+    # check denies the resource regardless of the reported posture score,
+    # which is the whole reason it exists. Only `verified` passes; the
+    # rest fail closed with a reason that says exactly what failed.
+    if resource.get("require_boot_integrity") and BOOT_INTEGRITY_ENABLED:
+        boot_integrity = claims.get("boot_integrity")
+        if boot_integrity == "verified":
+            pass
+        elif boot_integrity == "mismatch":
+            return False, "boot_integrity_mismatch"
+        elif boot_integrity == "invalid_signature":
+            return False, "boot_integrity_invalid"
+        else:
+            # Missing claim, or "unavailable": no quote was sent, or the
+            # device has no reference on file.
+            return False, "boot_integrity_required"
 
     # Step-up authentication (production-readiness revision).
     #

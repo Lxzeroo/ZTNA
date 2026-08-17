@@ -153,11 +153,66 @@ production deployment, should itself be an auditable event.
 
 ## 7. Future work
 
-- Attestation certificate chain validation (full TPM quote + PCR
-  comparison against a reference database).
+- Full TPM2_Quote with an attestation-key (AK) certificate chain back to
+  the TPM manufacturer (Section 8's measured-boot check is a pragmatic
+  stand-in: PCRs read by the agent, signed with the enrolled device key).
 - ECDSA P-256 support.
 - Mobile TEE (Secure Enclave / StrongBox) backends.
 - Replacing open self-enrollment with an admin-approved provisioning flow
   (closes the TOFU gap in Section 5; not addressed by this hardening pass).
 - Per-resource attestation strength tiers ("software key acceptable" vs.
   "TPM required").
+
+## 8. Measured-boot (PCR) attestation and signed posture -- device-trust pass
+
+Section 1's problem was the self-reported posture score. The key-possession
+protocol above proves the DEVICE is the one enrolled, but says nothing
+about what the device was RUNNING. This pass adds two independent axes:
+
+### 8.1 Measured-boot quotes (`common/tpm_quote.py`)
+
+TPM PCRs 0-7 hold hashes written by firmware, the bootloader, and the OS
+boot path BEFORE any user-mode process exists, and user-mode code cannot
+rewrite them -- it can only read them. The agent reads them through the
+platform's own interfaces (Windows: raw TPM2_PCR_Read through the TBS API
+via ctypes; Linux: `/sys/kernel/security/tpm0/pcrs`) and signs
+`{pcrs, nonce, timestamp}` with the SAME enrolled device key used for the
+Section 3 protocol. The IdP stores the signed values as the reference at
+enrollment and, at every login, classifies the incoming quote:
+`verified | mismatch | unavailable | invalid_signature` -- the
+`boot_integrity` token claim, denyable per resource via
+`require_boot_integrity`.
+
+**Honest scope, stated plainly:** this is NOT the TCG's standard remote
+attestation. The PCR values are read by the agent and signed by the
+device key, rather than signed inside the TPM by a restricted attestation
+key with a certificate chain to the manufacturer. A fully compromised
+kernel could feed the agent whatever values it wants. What it DOES close:
+an attacker without control of the device key cannot forge a quote, and a
+legitimate boot-state change (or tampering) is detected as `mismatch`
+against the enrollment-captured reference -- fail-closed, remedied by
+re-enrollment (the re-baseline step). The reference itself is
+trust-on-first-use, exactly like enrollment; device approval is the
+compensating control.
+
+Verified on real hardware: `read_pcrs()` returns 8 real SHA-256 digests
+via TBS on this machine's TPM 2.0 (Windows 11, non-elevated), and the
+`--demo` login reports `boot_integrity=verified`.
+
+### 8.2 Signed posture reports (`common/signed_posture.py`)
+
+The runtime report (score + per-check details) is signed with the
+enrolled device key and bound to the IdP's single-use challenge nonce:
+the canonical payload is `canonical_json(report)|nonce_b64`, mirroring
+`common/token_binding.py`'s shared-payload pattern. The IdP verifies the
+nonce against the outstanding challenge and the signature against the
+registered key before trusting the score (`posture_verified` claim,
+`require_signed_posture` policy flag). A replayed old report fails the
+nonce check; a forged one fails the signature. The
+`--simulate-compromised` report remains validly signed -- it tests policy
+logic, not signature validity.
+
+**Honest scope:** authenticity and freshness are now verifiable; the
+CONTENT is still self-measured by the agent. Only an external attestor
+(EDR/MDM federation) can verify the checks themselves -- the remaining
+item on this axis, explicitly out of scope here.

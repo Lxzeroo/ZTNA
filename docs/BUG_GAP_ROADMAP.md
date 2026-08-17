@@ -8,7 +8,7 @@ the report's own section 6 (Fix Priority).
 
 | # | Item | What changed |
 |---|---|---|
-| BUG-01 | Expired JWT accepted | Not reproducible on current `main` -- all 52 (now 57) tests pass, including the expiry test. Likely a stale/uncommitted snapshot at report time. Left as-is; flagged rather than "fixed" to avoid a fake diff. |
+| BUG-01 | Expired JWT accepted | Not reproducible on current `main` -- all 52 (now 73) tests pass, including the expiry test. Likely a stale/uncommitted snapshot at report time. Left as-is; flagged rather than "fixed" to avoid a fake diff. |
 | BUG-02 | No cert verification in tests | Fixed in `tests/test_ztna.py` **and** `agent/client_agent.py` (the report only caught the test-suite instance; the real client agent had the identical issue) -- both now verify against `CA_CERT_PATH` instead of `verify=False`. |
 | BUG-03 | Missing bcrypt on fresh setup | `requirements.txt` already had it pinned. Added a `common/preflight.py` dependency check so a genuinely broken env fails with a clear remedy instead of a raw `ModuleNotFoundError`. |
 | BUG-04 | Stale test-count docs | `docs/TEST_RESULTS_CURRENT.md` added with the real current run (57/0) and a note on why the old docs drifted. |
@@ -16,7 +16,8 @@ the report's own section 6 (Fix Priority).
 | GAP-02 | TPM fallback not policy-addressable | `hardware_backed` now flows: agent → `/enroll` → device registry → JWT claim → `pdp.policy_engine`'s new `require_hardware_attestation` resource flag. Off by default in `policies.json` (this sandbox has no real TPM) -- see the note in that file before enabling. |
 | GAP-13 | Demo credentials not deployment-safe | `idp/users_db.py` passwords/TOTP secrets now overridable per-user via `ZTNA_DEMO_PASSWORD_<USER>` / `ZTNA_DEMO_TOTP_SECRET_<USER>`. `preflight.py` WARNs at IdP startup listing which accounts are still on shipped defaults. |
 
-All of the above have tests (`tests/test_ztna.py`, 57 passing total).
+All of the above have tests (`tests/test_ztna.py`, 73 passing total after
+the device-trust pass).
 
 ## Not done -- genuinely separate phases
 
@@ -52,11 +53,20 @@ the report's Fix Priority order:
   standalone report.
 
 ### Phase 4 -- risk & identity depth (Fix Priority #10, plus GAP-01, GAP-14, GAP-15)
-- **GAP-01**: Independently verify device posture (TPM/remote attestation,
-  MDM/EDR) instead of trusting the agent's self-report. Related to but
-  larger than the GAP-02 fix above, which only addressed the *attestation
-  key's* hardware backing, not the posture fields (AV, disk encryption,
-  firewall) the agent also self-reports.
+- **GAP-01 (partially closed by the device-trust pass)**: the runtime
+  posture report is now SIGNED with the enrolled device key and bound to
+  the IdP's single-use challenge nonce (forged reports fail signature
+  verification; replayed old reports fail the nonce check), and boot-chain
+  integrity is now independently verifiable via TPM PCR quotes checked
+  against an enrollment-captured reference (`boot_integrity` claim,
+  `require_boot_integrity` policy flag). What remains open: the *content*
+  of the posture checks (AV, disk encryption, firewall) is still
+  self-measured by the agent, and the PCR quote is a device-key-signed
+  stand-in rather than a full TPM2_Quote with an AK certificate chain --
+  external attestation (MDM/EDR federation) is the remaining true fix.
+  Related to but larger than the GAP-02 fix above, which only addressed
+  the *attestation key's* hardware backing, not the posture fields the
+  agent also self-reports.
 - **GAP-11 / GAP-12**: Contextual risk engine (ALLOW/DENY/STEP-UP from
   combined signals) and behavioral anomaly baselines. These depend on
   GAP-05's live metrics existing first.

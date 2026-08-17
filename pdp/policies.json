@@ -7,7 +7,11 @@
       "min_device_trust": 50,
       "require_attestation": false,
       "require_mtls": true,
-      "business_hours_only": false
+      "business_hours_only": false,
+      "require_boot_integrity": false,
+      "_require_boot_integrity_note": "Measured-boot attestation (device-trust revision): demand that the login's signed PCR quote matched the reference captured at enrollment (boot_integrity claim == verified). Off by default because CI/dev hosts lack TPMs -- turning it on there would lock every device out. See docs/DEVICE_ATTESTATION.md section 8 before enabling.",
+      "require_signed_posture": false,
+      "_require_signed_posture_note": "Device-trust revision: demand that the device_trust_score came from a signature-verified, nonce-fresh signed posture report (posture_verified claim) rather than the plain self-reported field. Off by default to keep unenrolled/legacy clients working; safe to enable wherever require_attestation is already on, since every attested login has a device key."
     },
     "finance-app": {
       "min_role_level": 3,
@@ -20,7 +24,11 @@
       "max_auth_age_seconds": 300,
       "_max_auth_age_note": "Step-up: the user must have authenticated within the last 5 minutes to reach this high-sensitivity resource, regardless of whether their token is still unexpired. Set to null or remove to disable. See pdp/policy_engine.py.",
       "required_amr": ["pwd", "otp"],
-      "_required_amr_note": "Authentication methods this resource demands. Add \"device\" to require a cryptographically attested device login, not merely password+OTP."
+      "_required_amr_note": "Authentication methods this resource demands. Add \"device\" to require a cryptographically attested device login, not merely password+OTP.",
+      "require_boot_integrity": false,
+      "_require_boot_integrity_note": "Measured-boot attestation (device-trust revision): demand boot_integrity == verified (signed PCR quote matched the enrollment-captured reference). Independent deny point -- fails closed on mismatch/unavailable regardless of posture score. Off by default because CI/dev hosts lack TPMs; see docs/DEVICE_ATTESTATION.md section 8 before enabling.",
+      "require_signed_posture": false,
+      "_require_signed_posture_note": "Device-trust revision: demand posture_verified == true (score came from a signed, nonce-fresh report). Safe to enable here -- finance-app already requires attestation, so every allowed login has an enrolled device key."
     }
   }
 }

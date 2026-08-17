@@ -165,6 +165,43 @@ def compute_trust_score(device_id: str = None, simulate_compromised: bool = Fals
     return {"score": score, "checks": checks}
 
 
+def build_signed_posture_report(device_id: str, nonce_b64: str, hardware_backed: bool,
+                                simulate_compromised: bool = False):
+    """Build the signed, replay-protected posture envelope for a login.
+
+    {report, nonce, signature} where report is this module's usual
+    compute_trust_score() output (including the --simulate-compromised
+    variant -- the compromised report is still VALIDLY SIGNED, it just
+    carries a failing score, because that flag tests policy logic, not
+    signature validity) and signature covers
+    canonical_json(report)|nonce_b64 with the enrolled device key
+    (common/signed_posture.py defines the payload; signing reuses
+    agent/device_attestation.sign_bytes so all three signed artifacts --
+    attestation, token-binding proof, posture report -- provably use one
+    key and one algorithm).
+
+    Returns None when signing is impossible (no key yet, or the rare
+    TPM-signing failure after TPM enrollment) -- the caller falls back to
+    sending the plain score, exactly as before this feature existed.
+    """
+    import base64
+    from common import signed_posture
+    from agent import device_attestation
+
+    report = compute_trust_score(device_id=device_id,
+                                 simulate_compromised=simulate_compromised)
+    payload = signed_posture.build_posture_payload(report, nonce_b64)
+    try:
+        signature_b64 = base64.b64encode(
+            device_attestation.sign_bytes(device_id, payload, hardware_backed)
+        ).decode("ascii")
+    except Exception as e:  # noqa: BLE001 - never let a signing failure block login
+        print(f"[posture] WARNING: could not sign posture report ({e}) -- "
+              "sending unsigned score instead")
+        return None
+    return {"report": report, "nonce": nonce_b64, "signature": signature_b64}
+
+
 if __name__ == "__main__":
     import json
     print(json.dumps(compute_trust_score(), indent=2))

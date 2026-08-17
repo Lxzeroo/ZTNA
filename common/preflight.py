@@ -44,6 +44,7 @@ from common.config import (
     SERVICE_CERT_DIR, STATE_DIR, LOG_DIR, POLICIES_FILE, MTLS_ENABLED,
     TOKEN_TTL_SECONDS, CERT_EXPIRY_WARN_DAYS, STATE_BACKEND,
     REQUIRE_DEVICE_APPROVAL, TOKEN_BINDING_ENABLED,
+    BOOT_INTEGRITY_ENABLED, SIGNED_POSTURE_ENABLED,
 )
 
 ERROR = "ERROR"
@@ -260,6 +261,7 @@ def collect_findings(service: str):
     findings.extend(_check_writable_dir(STATE_DIR, "state"))
 
     # --- Policy file ---
+    policy_data = None
     if not os.path.exists(POLICIES_FILE):
         findings.append(_finding(
             ERROR, "policies_missing",
@@ -270,7 +272,7 @@ def collect_findings(service: str):
         try:
             import json
             with open(POLICIES_FILE, "r", encoding="utf-8") as f:
-                json.load(f)
+                policy_data = json.load(f)
         except (ValueError, OSError) as e:
             findings.append(_finding(
                 ERROR, "policies_invalid",
@@ -292,6 +294,48 @@ def collect_findings(service: str):
             "ZTNA_TOKEN_BINDING=0 -- a stolen token can be replayed from any host.",
             "Leave enabled unless you are debugging the proof path.",
         ))
+    # Device-trust revision: the per-resource requirements in policies.json
+    # are only enforced while their global toggle is on -- a policy that
+    # demands a feature the operator disabled is silently unenforced, which
+    # is exactly the failure mode preflight exists to catch.
+    if not BOOT_INTEGRITY_ENABLED:
+        findings.append(_finding(
+            WARN, "boot_integrity_disabled",
+            "ZTNA_BOOT_INTEGRITY=0 -- measured-boot quotes are neither sent nor "
+            "verified; every login carries boot_integrity=unavailable.",
+            "Leave enabled; per-resource enforcement is separate "
+            "(require_boot_integrity in pdp/policies.json).",
+        ))
+    if not SIGNED_POSTURE_ENABLED:
+        findings.append(_finding(
+            WARN, "signed_posture_disabled",
+            "ZTNA_SIGNED_POSTURE=0 -- posture reports are accepted as plain "
+            "self-reported scores; every login carries posture_verified=false.",
+            "Leave enabled; per-resource enforcement is separate "
+            "(require_signed_posture in pdp/policies.json).",
+        ))
+    if policy_data:
+        resources = (policy_data.get("resources") or {}).items()
+        boot_required = [n for n, p in resources if p.get("require_boot_integrity")]
+        posture_required = [n for n, p in resources if p.get("require_signed_posture")]
+        if boot_required and not BOOT_INTEGRITY_ENABLED:
+            findings.append(_finding(
+                WARN, "boot_integrity_required_but_disabled",
+                "Resource(s) " + ", ".join(sorted(boot_required)) + " set "
+                "require_boot_integrity, but ZTNA_BOOT_INTEGRITY=0 -- the "
+                "requirement is silently unenforced.",
+                "Re-enable ZTNA_BOOT_INTEGRITY, or remove the requirement from "
+                "pdp/policies.json if it was left in by mistake.",
+            ))
+        if posture_required and not SIGNED_POSTURE_ENABLED:
+            findings.append(_finding(
+                WARN, "signed_posture_required_but_disabled",
+                "Resource(s) " + ", ".join(sorted(posture_required)) + " set "
+                "require_signed_posture, but ZTNA_SIGNED_POSTURE=0 -- the "
+                "requirement is silently unenforced.",
+                "Re-enable ZTNA_SIGNED_POSTURE, or remove the requirement from "
+                "pdp/policies.json if it was left in by mistake.",
+            ))
     if STATE_BACKEND == "memory":
         findings.append(_finding(
             WARN, "state_backend_memory",
