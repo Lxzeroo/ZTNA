@@ -135,6 +135,8 @@ class GatewayHandler(JSONRequestHandler):
             username=claims.get("sub"), role=claims.get("role"),
             device_id=claims.get("device_id"),
             device_trust_score=claims.get("device_trust_score"),
+            boot_integrity=claims.get("boot_integrity"),
+            posture_verified=claims.get("posture_verified"),
             correlation_id=obs.get_correlation_id(),
         )
 

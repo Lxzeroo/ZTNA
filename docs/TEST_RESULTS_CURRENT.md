@@ -1,4 +1,4 @@
-# Captured Test Run -- Current (post bug/gap-report fixes)
+# Captured Test Run -- Current (post device-trust pass)
 
 Command: `python -m unittest tests.test_ztna -v`
 Environment: Python 3.14.3 (venv), all 4 services started as real subprocesses on loopback.
@@ -12,25 +12,36 @@ bug/gap report was comparing a stale written-down count against a live run
 and, understandably, calling the mismatch a bug).
 
 ```
-Ran 57 tests in 112.353s
+Ran 73 tests in 150.721s
 
 OK
 ```
 
-57/57 passing, 0 failed. This run also has certificate verification turned
-on for every test HTTP call (`verify=CA_CERT_PATH` instead of
+73/73 passing, 0 failed. This run has certificate verification turned on
+for every test HTTP call (`verify=CA_CERT_PATH` instead of
 `verify=False` -- see BUG-02 in the bug/gap report), so the
 `InsecureRequestWarning` that used to appear in test output is gone too.
 
-The 52 -> 57 jump is the bug/gap-report pass (`docs/BUG_GAP_ROADMAP.md`); the
-previous capture above predated it. This capture also includes
-`TestHardwareAttestationPolicy::test_login_token_carries_hardware_backed_claim`
-running as a discovered test again -- an uncommitted edit had accidentally
-nested it inside a neighbouring test (broken indentation), silently dropping
-it from discovery, and that run reported 56 rather than 57. Restoring its
-indentation was the whole fix; the assertion itself was relaxed from
-`assertFalse` to `assertIsInstance(..., bool)` so the test stays valid on
-machines both with and without a real TPM.
+Count history: 52 -> 57 was the bug/gap-report pass
+(`docs/BUG_GAP_ROADMAP.md`); 57 -> 73 is the device-trust pass
+(`docs/HARDENING.md` "Measured-boot attestation and signed posture
+pass"): `TestBootIntegrity` and `TestSignedPosture`, 16 tests. Their PCR
+values are fabricated -- tests exercise the protocol and the policy over
+real HTTPS with all four services running, never the real TPM, so CI
+stays hardware-independent. The real PCR read path (Windows TBS / Linux
+sysfs) is verified separately on real hardware: `read_pcrs()` returns 8
+real SHA-256 digests on this machine's TPM 2.0, and the full `--demo`
+agent flow reports `boot_integrity=verified, posture_verified=True` and
+reaches finance-app (see the changelog entry).
+
+One assertion is deliberately host-agnostic:
+`test_login_token_carries_hardware_backed_claim` checks that
+`hardware_backed` is present and boolean, not which value it has -- this
+machine has a real TPM (True), CI sandboxes do not (False). Asserting
+either value would make the suite host-specific; it also reverses an
+earlier accidental indentation that had nested the test inside a
+neighbouring method and silently dropped it from discovery (a run then
+reported 56, not 57).
 
 Regenerate this evidence yourself at any time with:
 ```

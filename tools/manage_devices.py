@@ -25,6 +25,7 @@ import sys
 import time
 
 from common import storage  # noqa: F401  (ensures backend config is loaded)
+from common import tpm_quote
 from idp import device_registry
 
 
@@ -32,6 +33,17 @@ def _fmt_time(ts):
     if not ts:
         return "-"
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+
+
+def _boot_ref_cell(device_id):
+    """One-line summary of the device's boot-integrity reference, or "-"
+    when it has none (no TPM, or the enrollment quote was rejected)."""
+    ref = tpm_quote.get_pcr_reference(device_id)
+    if not ref:
+        return "-"
+    age = tpm_quote.reference_age_seconds(device_id)
+    days = int(age / 86400) if age is not None else 0
+    return f"yes ({days}d)"
 
 
 def cmd_list(args):
@@ -47,13 +59,14 @@ def cmd_list(args):
             print("No devices awaiting approval.")
             return 0
 
-    print(f"{'DEVICE ID':<28} {'STATUS':<10} {'THUMBPRINT':<20} {'ENROLLED':<20}")
-    print("-" * 82)
+    print(f"{'DEVICE ID':<28} {'STATUS':<10} {'THUMBPRINT':<20} {'ENROLLED':<20} {'BOOT REF':<10}")
+    print("-" * 94)
     for r in rows:
         print(f"{r.get('device_id', '?'):<28} "
               f"{r.get('status', '?'):<10} "
               f"{(r.get('thumbprint') or '')[:16]:<20} "
-              f"{_fmt_time(r.get('enrolled_at')):<20}")
+              f"{_fmt_time(r.get('enrolled_at')):<20} "
+              f"{_boot_ref_cell(r.get('device_id', '')):<10}")
 
     pending = sum(1 for r in devices.values()
                   if r.get("status") == device_registry.STATUS_PENDING)
@@ -74,6 +87,15 @@ def cmd_show(args):
     print(f"enrolled_at    : {_fmt_time(record.get('enrolled_at'))}")
     print(f"approved_at    : {_fmt_time(record.get('approved_at'))}")
     print(f"approved_by    : {record.get('approved_by') or '-'}")
+    ref = tpm_quote.get_pcr_reference(args.show)
+    if ref:
+        print(f"pcr_reference  : {len(ref.get('pcrs') or [])} PCRs "
+              f"({ref.get('bank', '?')}), captured {_fmt_time(ref.get('captured_at'))}, "
+              f"source {ref.get('source', '?')}")
+        print("                 Re-enrolling the device recaptures the reference --")
+        print("                 that is the re-baseline step after authorized firmware/OS changes.")
+    else:
+        print(f"pcr_reference  : none (no measured-boot quote captured at enrollment)")
     if record.get("previous_thumbprint"):
         # Worth surfacing prominently: a changed key on an existing device_id
         # is either a legitimate re-enrollment or an attempted takeover.

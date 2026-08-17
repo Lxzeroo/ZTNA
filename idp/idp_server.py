@@ -26,16 +26,18 @@ Run:
 """
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from common.http_utils import JSONRequestHandler, serve
 from common.config import (IDP_HOST, IDP_PORT, IDP_BIND_HOST, ROLE_LEVELS,
-                            TOKEN_BINDING_ENABLED)
+                            TOKEN_BINDING_ENABLED, BOOT_INTEGRITY_ENABLED,
+                            SIGNED_POSTURE_ENABLED)
 from common.jwt_utils import issue_token
 from common.audit_log import log_event
 from common.totp import verify_totp
-from common import rate_limiter, obs
+from common import rate_limiter, obs, tpm_quote, signed_posture
 from idp.auth_backends import get_backend
 from idp import device_registry
 
@@ -69,6 +71,28 @@ class IdPHandler(JSONRequestHandler):
             return 400, {"error": "invalid_public_key", "detail": str(e)}
 
         status = record["status"]
+
+        # Measured-boot attestation (device-trust revision): capture the
+        # device's signed PCR values as the known-good reference. Verified
+        # signature-only -- there is no reference to compare against yet,
+        # so this is trust-on-first-use by construction (the same property
+        # the enrollment flow itself has; device approval is the
+        # compensating control). A rejected quote does NOT fail enrollment
+        # -- the device simply has no reference, and any resource requiring
+        # one will deny it with `boot_integrity_required`.
+        if BOOT_INTEGRITY_ENABLED:
+            pcr_quote = body.get("pcr_quote")
+            if pcr_quote:
+                if tpm_quote.verify_quote_signature(public_key_pem, pcr_quote):
+                    tpm_quote.store_pcr_reference(device_id, pcr_quote["pcrs"],
+                                                  source="enrollment", captured_at=time.time())
+                    obs.info("idp", "boot_reference_captured", device_id=device_id,
+                             detail="PCR reference stored at enrollment")
+                else:
+                    obs.warning("idp", "boot_reference_rejected", device_id=device_id,
+                                detail="enrollment quote signature invalid; "
+                                       "no boot-integrity reference stored")
+
         # An enrollment that lands in `pending` is NOT a success from the
         # caller's point of view, and reporting 200 "enrolled" would let an
         # agent believe it is attested when it is not -- precisely the silent
@@ -147,6 +171,61 @@ class IdPHandler(JSONRequestHandler):
         device_id = device_id_override or user.get("device_id") or f"unknown-{username}"
         role = user["role"]
 
+        # 3.5) Signed posture report + measured-boot quote (device-trust
+        # revision), verified BEFORE the consuming attestation check below.
+        # There is one challenge nonce and three consumers -- attestation,
+        # posture report, boot quote -- so the non-consuming checks run
+        # first and the consuming one last. This ordering is load-bearing:
+        # a replayed old report/quote fails precisely because its nonce is
+        # no longer the outstanding one (or the challenge is gone entirely).
+        posture_verified = False
+        boot_integrity = tpm_quote.QUOTE_UNAVAILABLE
+        token_score = int(device_trust_score)
+
+        record = device_registry.get_device(device_id)
+
+        if SIGNED_POSTURE_ENABLED and body.get("posture_report") and record:
+            envelope = body["posture_report"]
+            nonce_b64 = envelope.get("nonce", "") if isinstance(envelope, dict) else ""
+            if not device_registry.check_challenge(device_id, nonce_b64):
+                obs.warning("idp", "posture_rejected", device_id=device_id,
+                            reason="nonce_mismatch",
+                            detail="report nonce is not this login's outstanding challenge")
+            else:
+                ok, report, reason = signed_posture.verify_posture_report(
+                    record["public_key_pem"], envelope)
+                if ok:
+                    posture_verified = True
+                    # The verified report wins over the plain self-reported
+                    # field, so the score in the token is always the one
+                    # that was actually checked.
+                    token_score = report["score"]
+                else:
+                    obs.warning("idp", "posture_rejected", device_id=device_id,
+                                reason=reason)
+        elif SIGNED_POSTURE_ENABLED and body.get("posture_report") and not record:
+            obs.info("idp", "posture_rejected", device_id=device_id,
+                     reason="device_not_enrolled",
+                     detail="cannot verify a signed report without an enrolled device key")
+
+        if BOOT_INTEGRITY_ENABLED and body.get("pcr_quote") and record:
+            quote = body["pcr_quote"]
+            nonce_b64 = quote.get("nonce", "") if isinstance(quote, dict) else ""
+            if not device_registry.check_challenge(device_id, nonce_b64):
+                boot_integrity = tpm_quote.QUOTE_INVALID_SIGNATURE
+                obs.warning("idp", "boot_quote_rejected", device_id=device_id,
+                            reason="nonce_mismatch",
+                            detail="quote nonce is not this login's outstanding challenge")
+            else:
+                boot_integrity = tpm_quote.quote_status(
+                    record["public_key_pem"], quote,
+                    tpm_quote.get_pcr_reference(device_id))
+        elif BOOT_INTEGRITY_ENABLED and body.get("pcr_quote") and not record:
+            boot_integrity = tpm_quote.QUOTE_INVALID_SIGNATURE
+            obs.info("idp", "boot_quote_rejected", device_id=device_id,
+                     reason="device_not_enrolled",
+                     detail="cannot verify a quote without an enrolled device key")
+
         # 4) Optional cryptographic attestation.
         attested = False
         hardware_backed = False
@@ -179,16 +258,19 @@ class IdPHandler(JSONRequestHandler):
             username=username,
             role=role,
             device_id=device_id,
-            device_trust_score=int(device_trust_score),
+            device_trust_score=token_score,
             attested=attested,
             hardware_backed=hardware_backed,
             cnf_jkt=cnf_jkt,
             amr=amr,
+            boot_integrity=boot_integrity,
+            posture_verified=posture_verified,
         )
 
         log_event(event="authentication", username=username, source_ip=client_ip,
                   decision="allow", reason="mfa_ok", role=role, role_level=ROLE_LEVELS.get(role, 0),
-                  device_id=device_id, device_trust_score=int(device_trust_score), attested=attested,
+                  device_id=device_id, device_trust_score=token_score, attested=attested,
+                  boot_integrity=boot_integrity, posture_verified=posture_verified,
                   jti=token_data["claims"]["jti"], token_bound=bool(cnf_jkt),
                   correlation_id=obs.get_correlation_id())
 

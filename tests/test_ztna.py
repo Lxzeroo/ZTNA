@@ -355,6 +355,120 @@ def access(resource, token, with_proof=True):
     return requests.get(f"{GATEWAY_URL}{path}", headers=headers, verify=CA_CERT_PATH, timeout=5)
 
 
+# ---------------------------------------------------------------------------
+# Device-trust revision helpers: fabricated boot-integrity quotes and signed
+# posture reports. The PCR VALUES are fake -- tests exercise the protocol and
+# the policy, never the real TPM, so CI stays hardware-independent (GitHub
+# runners have no vTPM). Real PCR reading is covered by the documented
+# real-hardware procedure in docs/DEVICE_ATTESTATION.md section 8.
+# ---------------------------------------------------------------------------
+
+def fake_pcrs(seed="00"):
+    """Eight distinct, well-formed 32-byte SHA-256 digests (lowercase hex)."""
+    return [f"{seed}{i:02x}" * 16 for i in range(8)]
+
+
+def build_pcr_quote(device_id, nonce_b64, pcrs=None):
+    """Build a quote envelope signed with the device's enrolled key.
+
+    `pcrs` defaults to fake_pcrs(); passing different values (still signed
+    by the right key) is how tests simulate a boot-state change.
+    """
+    import base64 as _b64
+    import time as _time
+    from agent import device_attestation
+    from common import tpm_quote
+
+    info = device_attestation.ensure_enrolled(device_id)
+    pcrs = pcrs if pcrs is not None else fake_pcrs()
+    timestamp = int(_time.time())
+    payload = tpm_quote.canonical_quote_payload(pcrs, nonce_b64, timestamp)
+    signature = _b64.b64encode(
+        device_attestation.sign_bytes(device_id, payload, info["hardware_backed"])
+    ).decode("ascii")
+    return {"pcrs": pcrs, "nonce": nonce_b64,
+            "timestamp": timestamp, "signature": signature}
+
+
+def build_posture_report(device_id, nonce_b64, report=None):
+    """Build a signed posture envelope with the device's enrolled key."""
+    import base64 as _b64
+    from agent import device_attestation
+    from common import signed_posture
+
+    info = device_attestation.ensure_enrolled(device_id)
+    report = report if report is not None else {
+        "score": 95,
+        "checks": {"os_supported": True, "antivirus_running": True,
+                   "disk_encryption": True, "firewall_enabled": True},
+    }
+    payload = signed_posture.build_posture_payload(report, nonce_b64)
+    signature = _b64.b64encode(
+        device_attestation.sign_bytes(device_id, payload, info["hardware_backed"])
+    ).decode("ascii")
+    return {"report": report, "nonce": nonce_b64, "signature": signature}
+
+
+def challenge_for(device_id):
+    """Issue an attestation challenge for a device; return the nonce."""
+    return requests.post(f"{IDP_URL}/challenge", json={"device_id": device_id},
+                         verify=CA_CERT_PATH, timeout=5).json()["nonce"]
+
+
+def enroll_with_boot_reference(device_id, pcrs=None, do_approve=True):
+    """Enroll a device WITH a signed PCR quote, so the IdP captures a
+    boot-integrity reference -- mirroring the real agent's enrollment flow
+    (reference capture is part of enrollment, not a separate admin step).
+    """
+    import base64 as _b64
+    import secrets as _secrets
+    from agent import device_attestation
+
+    pcrs = pcrs if pcrs is not None else fake_pcrs()
+    info = device_attestation.ensure_enrolled(device_id)
+    client_nonce = _b64.b64encode(_secrets.token_bytes(32)).decode("ascii")
+    quote = build_pcr_quote(device_id, client_nonce, pcrs=pcrs)
+    resp = requests.post(f"{IDP_URL}/enroll", json={
+        "device_id": device_id, "public_key_pem": info["public_key_pem"],
+        "hardware_backed": info["hardware_backed"], "pcr_quote": quote,
+    }, verify=CA_CERT_PATH, timeout=5)
+    if do_approve:
+        approve(device_id)
+    return info, resp
+
+
+def enroll_challenge_and_sign(device_id, do_approve=True):
+    """Enroll, approve, and issue a challenge. Returns
+    (public_key_pem, signature, nonce_b64) -- the nonce is returned so the
+    caller can bind a quote/posture report to the SAME challenge."""
+    from agent import device_attestation
+    info, _ = enroll_only(device_id)
+    if do_approve:
+        approve(device_id)
+    nonce = challenge_for(device_id)
+    sig = device_attestation.sign_nonce(device_id, nonce, info["hardware_backed"])
+    return info["public_key_pem"], sig, nonce
+
+
+def login_full(username, password, score=95, device_id=None, attestation_signature=None,
+               pcr_quote=None, posture_report=None):
+    """login() plus the device-trust revision's optional fields."""
+    code = current_totp(USERS[username]["totp_secret"])
+    body = {
+        "username": username, "password": password, "otp": code,
+        "device_trust_score": score,
+    }
+    if device_id is not None:
+        body["device_id"] = device_id
+    if attestation_signature is not None:
+        body["attestation_signature"] = attestation_signature
+    if pcr_quote is not None:
+        body["pcr_quote"] = pcr_quote
+    if posture_report is not None:
+        body["posture_report"] = posture_report
+    return requests.post(f"{IDP_URL}/login", json=body, verify=CA_CERT_PATH, timeout=5)
+
+
 class TestAuthentication(unittest.TestCase):
 
     def test_valid_credentials_and_mfa_issue_token(self):
@@ -942,22 +1056,17 @@ class TestHardwareAttestationPolicy(unittest.TestCase):
             pe._policy_cache = original
 
     def test_login_token_carries_hardware_backed_claim(self):
-        """The login token should always contain the hardware_backed claim."""
+        """A software-fallback device (this sandbox has no real TPM -- see
+        docs/DEVICE_ATTESTATION.md) should get hardware_backed=False, not
+        an absent claim, so policy can rely on it always being present."""
         device_id = f"test-hw-claim-{id(self)}"
-
         _, signature = enroll_and_sign(device_id)
-
-        claims = login(
-            "bob",
-            "Manager#2026",
-            95,
-            device_id=device_id,
-            attestation_signature=signature
-        ).json()["claims"]
-
+        claims = login("bob", "Manager#2026", 95, device_id=device_id,
+                        attestation_signature=signature).json()["claims"]
         self.assertIn("hardware_backed", claims)
-
-        # The value should reflect the attestation mechanism actually used.
+        # The claim must always be present and boolean; its VALUE depends on
+        # the host (this machine has a real TPM -> True; CI sandboxes ->
+        # False). Asserting either value would make the suite host-specific.
         self.assertIsInstance(claims["hardware_backed"], bool)
 
 
@@ -1122,6 +1231,272 @@ class TestPreflightValidation(unittest.TestCase):
             self.assertIn("policies_missing", checks)
         finally:
             preflight.POLICIES_FILE = original
+
+
+class TestBootIntegrity(unittest.TestCase):
+    """Device-trust revision: measured-boot PCR quotes signed by the
+    enrolled device key, verified against the reference captured at
+    enrollment (common/tpm_quote.py), surfaced as the boot_integrity token
+    claim and independently enforceable by pdp/policy_engine.py's
+    require_boot_integrity flag."""
+
+    def _attested_login_with_quote(self, device_id, pcrs=None):
+        """Attested login whose quote, posture-side nonce, and attestation
+        signature are all bound to ONE challenge (challenges are
+        single-slot per device -- a stray intermediate challenge would
+        overwrite the one everything else is bound to)."""
+        from agent import device_attestation
+        nonce = challenge_for(device_id)
+        info = device_attestation.ensure_enrolled(device_id)
+        sig = device_attestation.sign_nonce(device_id, nonce, info["hardware_backed"])
+        quote = build_pcr_quote(device_id, nonce, pcrs=pcrs)
+        return login_full("bob", "Manager#2026", 95, device_id=device_id,
+                          attestation_signature=sig, pcr_quote=quote)
+
+    def test_valid_quote_yields_verified_claim(self):
+        device_id = f"test-boot-valid-{id(self)}"
+        enroll_with_boot_reference(device_id)
+        r = self._attested_login_with_quote(device_id)
+        self.assertEqual(r.status_code, 200)
+        claims = r.json()["claims"]
+        self.assertTrue(claims["attested"])
+        self.assertEqual(claims["boot_integrity"], "verified")
+
+    def test_tampered_quote_yields_invalid_signature(self):
+        device_id = f"test-boot-tamper-{id(self)}"
+        enroll_with_boot_reference(device_id)
+        from agent import device_attestation
+        nonce = challenge_for(device_id)
+        info = device_attestation.ensure_enrolled(device_id)
+        sig = device_attestation.sign_nonce(device_id, nonce, info["hardware_backed"])
+        quote = build_pcr_quote(device_id, nonce)
+        # Tamper AFTER signing: flip one hex digit in the first PCR value.
+        first = quote["pcrs"][0]
+        quote["pcrs"][0] = ("1" if first[0] != "1" else "0") + first[1:]
+        r = login_full("bob", "Manager#2026", 95, device_id=device_id,
+                       attestation_signature=sig, pcr_quote=quote)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["claims"]["boot_integrity"], "invalid_signature")
+
+    def test_wrong_pcr_values_yield_mismatch_claim(self):
+        device_id = f"test-boot-mismatch-{id(self)}"
+        enroll_with_boot_reference(device_id)
+        # Validly SIGNED, but different values than the stored reference --
+        # what a legitimate firmware/OS update looks like before re-baseline.
+        r = self._attested_login_with_quote(device_id, pcrs=fake_pcrs(seed="ff"))
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["claims"]["boot_integrity"], "mismatch")
+
+    def test_absent_quote_yields_unavailable_claim(self):
+        device_id = f"test-boot-absent-{id(self)}"
+        _, sig = enroll_and_sign(device_id)
+        r = login_full("bob", "Manager#2026", 95, device_id=device_id,
+                       attestation_signature=sig)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["claims"]["boot_integrity"], "unavailable")
+
+    def test_quote_without_reference_yields_unavailable_claim(self):
+        device_id = f"test-boot-noref-{id(self)}"
+        _, sig, nonce = enroll_challenge_and_sign(device_id)  # enrollment carried no quote
+        quote = build_pcr_quote(device_id, nonce)
+        r = login_full("bob", "Manager#2026", 95, device_id=device_id,
+                       attestation_signature=sig, pcr_quote=quote)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["claims"]["boot_integrity"], "unavailable")
+
+    def test_reenrollment_recaptures_reference(self):
+        """Re-enrolling with a fresh quote re-baselines the reference --
+        the documented remedy after an authorized firmware/OS change."""
+        device_id = f"test-boot-rebaseline-{id(self)}"
+        enroll_with_boot_reference(device_id, pcrs=fake_pcrs(seed="aa"))
+        enroll_with_boot_reference(device_id, pcrs=fake_pcrs(seed="bb"))
+
+        r = self._attested_login_with_quote(device_id, pcrs=fake_pcrs(seed="aa"))
+        self.assertEqual(r.json()["claims"]["boot_integrity"], "mismatch")
+
+        r = self._attested_login_with_quote(device_id, pcrs=fake_pcrs(seed="bb"))
+        self.assertEqual(r.json()["claims"]["boot_integrity"], "verified")
+
+    def test_quote_and_signed_posture_travel_together(self):
+        """One login carrying both envelopes -- the real agent path."""
+        device_id = f"test-boot-both-{id(self)}"
+        enroll_with_boot_reference(device_id)
+        _, sig, nonce = enroll_challenge_and_sign(device_id)
+        quote = build_pcr_quote(device_id, nonce)
+        envelope = build_posture_report(device_id, nonce)
+        r = login_full("bob", "Manager#2026", 10, device_id=device_id,
+                       attestation_signature=sig, pcr_quote=quote,
+                       posture_report=envelope)
+        self.assertEqual(r.status_code, 200)
+        claims = r.json()["claims"]
+        self.assertEqual(claims["boot_integrity"], "verified")
+        self.assertTrue(claims["posture_verified"])
+        self.assertEqual(claims["device_trust_score"], 95)  # report wins over body
+
+    @staticmethod
+    def _pdp_claims(boot_integrity):
+        return {
+            "role": "finance_manager", "device_trust_score": 95,
+            "attested": True, "hardware_backed": True,
+            "boot_integrity": boot_integrity, "posture_verified": True,
+            "auth_time": int(time.time()), "amr": ["pwd", "otp", "device"],
+        }
+
+    def test_pdp_require_boot_integrity_allows_verified(self):
+        from pdp import policy_engine as pe
+        original = dict(pe._policy_cache)
+        # Default (flag off): no boot_integrity claim needed at all.
+        allow, reason = pe.evaluate(self._pdp_claims(None), "finance-app")
+        self.assertTrue(allow, reason)
+        try:
+            pe._policy_cache["finance-app"] = {
+                **original["finance-app"], "require_boot_integrity": True}
+            allow, reason = pe.evaluate(self._pdp_claims("verified"), "finance-app")
+            self.assertTrue(allow, reason)
+            self.assertEqual(reason, "policy_match")
+        finally:
+            pe._policy_cache = original
+
+    def test_pdp_boot_integrity_denials(self):
+        """Denied on its own -- regardless of the (high) posture score."""
+        from pdp import policy_engine as pe
+        original = dict(pe._policy_cache)
+        cases = {
+            "mismatch": "boot_integrity_mismatch",
+            "invalid_signature": "boot_integrity_invalid",
+            "unavailable": "boot_integrity_required",
+            None: "boot_integrity_required",
+        }
+        try:
+            pe._policy_cache["finance-app"] = {
+                **original["finance-app"], "require_boot_integrity": True}
+            for value, expected_reason in cases.items():
+                allow, reason = pe.evaluate(self._pdp_claims(value), "finance-app")
+                self.assertFalse(allow, f"boot_integrity={value!r} must deny")
+                self.assertEqual(reason, expected_reason)
+        finally:
+            pe._policy_cache = original
+
+
+class TestSignedPosture(unittest.TestCase):
+    """Device-trust revision: the posture report is signed with the
+    enrolled device key and bound to the IdP's single-use challenge nonce,
+    so it can be neither forged nor replayed (common/signed_posture.py).
+    The --simulate-compromised report is still VALIDLY signed -- it tests
+    policy, not signature validity."""
+
+    def test_valid_signed_report_yields_verified_claim_and_report_score(self):
+        device_id = f"test-posture-valid-{id(self)}"
+        _, sig, nonce = enroll_challenge_and_sign(device_id)
+        envelope = build_posture_report(device_id, nonce)  # score 95
+        r = login_full("bob", "Manager#2026", 10, device_id=device_id,
+                       attestation_signature=sig, posture_report=envelope)
+        self.assertEqual(r.status_code, 200)
+        claims = r.json()["claims"]
+        self.assertTrue(claims["posture_verified"])
+        self.assertEqual(claims["device_trust_score"], 95, "verified report wins over the body field")
+
+    def test_unsigned_report_means_posture_unverified(self):
+        device_id = f"test-posture-unsigned-{id(self)}"
+        _, sig = enroll_and_sign(device_id)
+        r = login_full("bob", "Manager#2026", 80, device_id=device_id,
+                       attestation_signature=sig)
+        self.assertEqual(r.status_code, 200)
+        claims = r.json()["claims"]
+        self.assertFalse(claims["posture_verified"])
+        self.assertEqual(claims["device_trust_score"], 80)
+
+    def test_wrong_key_signature_rejected(self):
+        device_id = f"test-posture-wrongkey-{id(self)}"
+        other_id = f"test-posture-otherkey-{id(self)}"
+        _, sig, nonce = enroll_challenge_and_sign(device_id)
+        enroll_only(other_id)
+        approve(other_id)
+        # Envelope signed by ANOTHER enrolled device's key.
+        envelope = build_posture_report(other_id, nonce)
+        r = login_full("bob", "Manager#2026", 90, device_id=device_id,
+                       attestation_signature=sig, posture_report=envelope)
+        self.assertEqual(r.status_code, 200)
+        self.assertFalse(r.json()["claims"]["posture_verified"])
+
+    def test_replayed_old_envelope_rejected(self):
+        device_id = f"test-posture-replay-{id(self)}"
+        _, sig1, nonce1 = enroll_challenge_and_sign(device_id)
+        envelope = build_posture_report(device_id, nonce1)
+        r = login_full("bob", "Manager#2026", 90, device_id=device_id,
+                       attestation_signature=sig1, posture_report=envelope)
+        self.assertTrue(r.json()["claims"]["posture_verified"])
+
+        # Fresh login, fresh challenge -- replay the OLD envelope verbatim.
+        # Its nonce is consumed/gone, so the signature is sound but the
+        # binding is stale: the report must not be trusted.
+        _, sig2, nonce2 = enroll_challenge_and_sign(device_id)
+        self.assertNotEqual(nonce1, nonce2)
+        r = login_full("bob", "Manager#2026", 90, device_id=device_id,
+                       attestation_signature=sig2, posture_report=envelope)
+        self.assertEqual(r.status_code, 200)
+        self.assertFalse(r.json()["claims"]["posture_verified"])
+
+    def test_simulate_compromised_report_is_signed_and_denied_on_trust(self):
+        """The --simulate-compromised path end to end: the report matches
+        agent/device_posture.py's simulated shape, it is VALIDLY signed
+        (posture_verified=True), and the denial is the TRUST check -- not a
+        signature failure."""
+        device_id = f"test-posture-compromised-{id(self)}"
+        _, sig, nonce = enroll_challenge_and_sign(device_id)
+        compromised = {
+            "score": 20,
+            "checks": {
+                "os_supported": False, "antivirus_running": False,
+                "disk_encryption": False, "firewall_enabled": False,
+                "note": "SIMULATED COMPROMISE (--simulate-compromised)",
+            },
+        }
+        envelope = build_posture_report(device_id, nonce, report=compromised)
+        r = login_full("bob", "Manager#2026", 95, device_id=device_id,
+                       attestation_signature=sig, posture_report=envelope)
+        claims = r.json()["claims"]
+        self.assertTrue(claims["posture_verified"],
+                        "compromised report is still validly signed")
+        self.assertEqual(claims["device_trust_score"], 20)
+        resp = access("finance-app", r.json()["access_token"])
+        self.assertEqual(resp.status_code, 403)
+        self.assertIn("insufficient_device_trust", resp.json()["reason"])
+
+    @staticmethod
+    def _pdp_claims(posture_verified):
+        return {
+            "role": "finance_manager", "device_trust_score": 95,
+            "attested": True, "hardware_backed": True,
+            "posture_verified": posture_verified,
+            "auth_time": int(time.time()), "amr": ["pwd", "otp", "device"],
+        }
+
+    def test_pdp_require_signed_posture_denies_unverified(self):
+        from pdp import policy_engine as pe
+        original = dict(pe._policy_cache)
+        try:
+            pe._policy_cache["finance-app"] = {
+                **original["finance-app"], "require_signed_posture": True}
+            allow, reason = pe.evaluate(self._pdp_claims(False), "finance-app")
+            self.assertFalse(allow)
+            self.assertEqual(reason, "signed_posture_required")
+        finally:
+            pe._policy_cache = original
+
+    def test_pdp_require_signed_posture_allows_verified(self):
+        from pdp import policy_engine as pe
+        original = dict(pe._policy_cache)
+        # Default (flag off): an unverified report is still accepted.
+        allow, reason = pe.evaluate(self._pdp_claims(False), "finance-app")
+        self.assertTrue(allow, reason)
+        try:
+            pe._policy_cache["finance-app"] = {
+                **original["finance-app"], "require_signed_posture": True}
+            allow, reason = pe.evaluate(self._pdp_claims(True), "finance-app")
+            self.assertTrue(allow, reason)
+        finally:
+            pe._policy_cache = original
 
 
 if __name__ == "__main__":
