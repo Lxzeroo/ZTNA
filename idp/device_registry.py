@@ -48,11 +48,11 @@ State moved from a module-level dict to common/storage.py for two reasons:
 
 Challenges deliberately stay in memory for the file/memory backends: they
 live 30 seconds, are single-use, and losing them on restart is correct
-behaviour rather than a bug. Under ZTNA_STATE_BACKEND=sqlite they live in
-the shared "challenges" namespace instead, so a challenge issued by one
-IdP instance can be consumed by another (HA pass -- see
+behaviour rather than a bug. Under a shared backend (sqlite or redis)
+they live in the shared "challenges" namespace instead, so a challenge
+issued by one IdP instance can be consumed by another (HA pass -- see
 docs/HARDENING.md item 13); the same single-use pop semantics apply via
-SqliteBackend.pop.
+the backend's atomic pop.
 """
 import base64
 import hashlib
@@ -86,12 +86,18 @@ CHALLENGE_NAMESPACE = "challenges"
 
 
 def _shared_backend():
-    """The SqliteBackend when ZTNA_STATE_BACKEND=sqlite, else None. Challenges
-    are shared across IdP instances only in that mode; the file/memory
-    backends keep the historical in-memory dict (see module docstring)."""
-    from common.storage import SqliteBackend, get_backend
+    """A shared-state backend (sqlite or redis), else None. Challenges are
+    shared across IdP instances only in that mode; the file/memory
+    backends keep the historical in-memory dict (see module docstring).
+
+    Gated on the two atomicity primitives the challenge flow needs
+    (atomic_update / pop) rather than on a backend type -- SqliteBackend
+    and RedisBackend both provide them."""
+    from common.storage import get_backend
     backend = get_backend()
-    return backend if isinstance(backend, SqliteBackend) else None
+    if hasattr(backend, "atomic_update") and hasattr(backend, "pop"):
+        return backend
+    return None
 
 
 def _store_challenge(device_id: str, nonce_bytes: bytes, expires_at: float) -> None:

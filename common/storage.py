@@ -41,16 +41,18 @@ Backends
              keep the file on a local disk. Two extra primitives beyond
              the StorageBackend interface exist on this class for the
              callers that need atomicity -- atomic_update() and pop().
-  redis   -- NOT IMPLEMENTED. The interface below is deliberately shaped so
-             it can be written without touching callers: every operation is
-             a key/value get-set-delete or a small atomic counter, which is
-             what a Redis (or DynamoDB, or Postgres) backend would need.
-             See docs/HARDENING.md before implementing -- a shared backend
-             changes the failure model, and the fail-open/fail-closed
-             decision has to be made explicitly rather than inherited.
-             (Tracked as GAP-07 in docs/BUG_GAP_ROADMAP.md.)
+  redis   -- one shared redis server, reached by a minimal RESP2 client
+             over stdlib sockets (no new dependency). The multi-INSTANCE,
+             multi-HOST choice: the store is a real network service rather
+             than a shared file. `atomic_update` uses WATCH/MULTI/EXEC,
+             `pop` a single fixed Lua script -- the same concurrency
+             contract as sqlite (GAP-07, see docs/HARDENING.md item 15).
+             FAILS CLOSED by deliberate decision: an unreachable store
+             raises RedisUnavailable, which surfaces as 500 (deny) on the
+             request path and as an unhealthy state_store in /ready. No
+             cluster/Sentinel/TLS support.
 
-Select with ZTNA_STATE_BACKEND=memory|file|sqlite (default file).
+Select with ZTNA_STATE_BACKEND=memory|file|sqlite|redis (default file).
 """
 import json
 import os
@@ -58,6 +60,13 @@ import threading
 import time
 
 _lock = threading.RLock()
+
+
+class RedisUnavailable(Exception):
+    """The redis store could not be reached or answered. FAIL-CLOSED by
+    deliberate decision (see the module docstring): the request path
+    surfaces 500 (deny) and /ready reports unhealthy. health() is the only
+    place that catches this deliberately."""
 
 
 def atomic_write_json(path: str, data) -> None:
@@ -401,13 +410,305 @@ class SqliteBackend(StorageBackend):
         return self._tx(run)
 
 
+# ---------------------------------------------------------------------------
+# Minimal RESP2 (Redis Serialization Protocol) client -- stdlib sockets only.
+# Covers exactly the command surface RedisBackend needs; deliberately not a
+# general-purpose redis client.
+# ---------------------------------------------------------------------------
+
+def _encode_command(args) -> bytes:
+    parts = [f"*{len(args)}\r\n".encode("ascii")]
+    for arg in args:
+        if not isinstance(arg, bytes):
+            arg = str(arg).encode("utf-8")
+        parts.append(b"$" + str(len(arg)).encode("ascii") + b"\r\n" + arg + b"\r\n")
+    return b"".join(parts)
+
+
+def _read_reply(rfile):
+    """Read one RESP2 reply from a buffered socket file object.
+
+    Bulk strings are length-driven, so embedded CRLFs are safe. `*-1`
+    (nil array -- the WATCH-aborted EXEC) returns None, which is exactly
+    how atomic_update detects contention; `$-1` (nil bulk) also returns
+    None, which is how absent GET keys surface.
+    """
+    prefix = rfile.read(1)
+    if not prefix:
+        raise RedisUnavailable("connection closed by redis")
+    if prefix == b"+":
+        return rfile.readline().rstrip(b"\r\n").decode("utf-8", errors="replace")
+    if prefix == b"-":
+        message = rfile.readline().rstrip(b"\r\n").decode("utf-8", errors="replace")
+        raise RedisUnavailable(f"redis error: {message}")
+    if prefix == b":":
+        return int(rfile.readline().rstrip(b"\r\n"))
+    if prefix == b"$":
+        length = int(rfile.readline().rstrip(b"\r\n"))
+        if length == -1:
+            return None
+        data = rfile.read(length)
+        rfile.read(2)  # trailing CRLF
+        return data
+    if prefix == b"*":
+        count = int(rfile.readline().rstrip(b"\r\n"))
+        if count == -1:
+            return None
+        return [_read_reply(rfile) for _ in range(count)]
+    raise RedisUnavailable(f"unexpected reply prefix: {prefix!r}")
+
+
+class RedisBackend(StorageBackend):
+    """Shared key/value state in one redis server.
+
+    One connection PER THREAD (threading.local), exactly like
+    SqliteBackend: http.server.ThreadingHTTPServer gives every request its
+    own thread, and a single socket cannot be shared safely. Connections
+    are lazy; a dropped connection is re-established once per operation so
+    a transient blip self-heals.
+
+    Beyond the StorageBackend interface, exposes the same two concurrency
+    primitives as SqliteBackend (callers gate on hasattr, not on type):
+
+      atomic_update -- WATCH/GET/mutate/MULTI/SET/EXEC with a retry loop;
+                       the mutator applies on first insert too.
+      pop           -- one fixed Lua script: atomic GET+DEL, the
+                       single-use-challenge primitive.
+
+    FAIL-CLOSED, decided deliberately (the module docstring demands the
+    decision be explicit): any socket or protocol failure raises
+    RedisUnavailable. The request path surfaces 500 (deny) -- an
+    unavailable revocation store must never mean "nothing is revoked" --
+    and health() reports unhealthy, which /ready folds into a 503.
+
+    Honest scope: RESP2 only, no TLS (rediss:// unsupported -- tunnel or
+    trusted network), no cluster/Sentinel, verified against redis 7.
+    SCAN-based all() and the replace_namespace batch are not
+    snapshot-atomic against concurrent writers (sqlite's BEGIN IMMEDIATE
+    is stronger); all current callers of those paths are reset/admin/CLI
+    operations, not hot request paths.
+    """
+
+    # The single-use-challenge script: return the value and delete the key
+    # in one atomic step -- the only way GET+DEL stays race-free in redis.
+    _POP_LUA = ("local v = redis.call('GET', KEYS[1]) "
+                "if v then redis.call('DEL', KEYS[1]) return v end "
+                "return nil")
+
+    def __init__(self, url: str, connect_timeout: float = 2.0, read_timeout: float = 5.0):
+        import urllib.parse
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme != "redis":
+            raise ValueError(
+                f"unsupported redis URL scheme {parsed.scheme!r} -- the RESP2 "
+                f"client speaks no TLS; use redis:// (see common/config.REDIS_URL)")
+        self._host = parsed.hostname or "127.0.0.1"
+        self._port = parsed.port or 6379
+        self._db = int((parsed.path or "/0").strip("/") or "0")
+        self._password = urllib.parse.unquote(parsed.password) if parsed.password else None
+        self._connect_timeout = connect_timeout
+        self._read_timeout = read_timeout
+        self._local = threading.local()
+
+    # -- connection management -------------------------------------------
+
+    def _close_conn(self) -> None:
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            _sock, rfile = conn
+            try:
+                rfile.close()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                _sock.close()
+            except Exception:  # noqa: BLE001
+                pass
+        self._local.conn = None
+
+    def close(self) -> None:
+        """Close this thread's connection. Process exit closes them anyway,
+        but explicit close keeps long-running tools (and tests) from
+        leaking sockets."""
+        self._close_conn()
+
+    def _connect(self):
+        import socket as _socket
+        try:
+            sock = _socket.create_connection((self._host, self._port),
+                                             timeout=self._connect_timeout)
+        except OSError as e:
+            raise RedisUnavailable(
+                f"cannot reach redis at {self._host}:{self._port}: {e}") from e
+        try:
+            sock.settimeout(self._read_timeout)
+            rfile = sock.makefile("rb")
+            conn = (sock, rfile)
+            if self._password:
+                self._send_and_read(conn, "AUTH", self._password)
+            if self._db:
+                self._send_and_read(conn, "SELECT", self._db)
+            self._local.conn = conn
+            return conn
+        except Exception:
+            try:
+                sock.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+
+    def _send_and_read(self, conn, *args):
+        sock, rfile = conn
+        sock.sendall(_encode_command(args))
+        return _read_reply(rfile)
+
+    def _command(self, *args):
+        """Send one command, reconnecting once on a dropped connection.
+
+        Protocol errors (`-ERR` replies) raise RedisUnavailable directly
+        WITHOUT reconnecting -- the server is alive and answered; a
+        reconnect would just repeat the mistake.
+        """
+        import socket as _socket
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = self._connect()
+        try:
+            return self._send_and_read(conn, *args)
+        except RedisUnavailable:
+            raise
+        except (OSError, _socket.timeout) as e:
+            self._close_conn()
+            conn = self._connect()  # raises RedisUnavailable if unreachable
+            try:
+                return self._send_and_read(conn, *args)
+            except (OSError, _socket.timeout) as e2:
+                self._close_conn()
+                raise RedisUnavailable(
+                    f"redis unreachable at {self._host}:{self._port}: {e2}") from e2
+
+    # -- key layout -------------------------------------------------------
+
+    def _redis_key(self, namespace: str, key: str) -> str:
+        # Namespace/key characters are already constrained (alnum, -_.),
+        # so no glob metacharacters can leak into SCAN MATCH patterns.
+        return f"pyztna:{namespace}:{key}"
+
+    def _redis_keys(self, namespace: str) -> list:
+        prefix = f"pyztna:{namespace}:"
+        keys = []
+        cursor = "0"
+        while True:
+            reply = self._command("SCAN", cursor, "MATCH", prefix + "*", "COUNT", 1000)
+            cursor = reply[0].decode("ascii") if isinstance(reply[0], bytes) else str(reply[0])
+            for k in reply[1]:
+                keys.append(k.decode("ascii") if isinstance(k, bytes) else k)
+            if cursor == "0":
+                break
+        return keys
+
+    # -- StorageBackend interface -----------------------------------------
+
+    def get(self, namespace, key, default=None):
+        raw = self._command("GET", self._redis_key(namespace, key))
+        if raw is None:
+            return default
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8")
+        return json.loads(raw)
+
+    def set(self, namespace, key, value) -> None:
+        self._command("SET", self._redis_key(namespace, key), json.dumps(value))
+
+    def delete(self, namespace, key) -> None:
+        self._command("DEL", self._redis_key(namespace, key))
+
+    def all(self, namespace) -> dict:
+        prefix = f"pyztna:{namespace}:"
+        result = {}
+        for raw_key in self._redis_keys(namespace):
+            key = raw_key[len(prefix):]
+            raw = self._command("GET", raw_key)
+            if raw is not None:
+                if isinstance(raw, bytes):
+                    raw = raw.decode("utf-8")
+                result[key] = json.loads(raw)
+        return result
+
+    def replace_namespace(self, namespace, mapping) -> None:
+        existing = self._redis_keys(namespace)
+        self._command("MULTI")
+        if existing:
+            self._command("DEL", *existing)
+        for key, value in mapping.items():
+            self._command("SET", self._redis_key(namespace, key), json.dumps(value))
+        results = self._command("EXEC")
+        if results is None:
+            raise RedisUnavailable(
+                "replace_namespace transaction aborted (concurrent writer)")
+
+    def health(self):
+        try:
+            self._command("PING")
+            return True, (f"redis backend at {self._host}:{self._port}/{self._db} "
+                          f"(shared across instances)")
+        except RedisUnavailable as e:
+            return False, f"redis backend unavailable at {self._host}:{self._port}: {e}"
+
+    # -- concurrency primitives (shared-backend contract) -----------------
+
+    def atomic_update(self, namespace, key, default_factory, mutator):
+        """Read-modify-write one key via WATCH/MULTI/EXEC.
+
+        The mutator is applied in BOTH cases -- absent keys start from
+        default_factory(), so a counter's first increment counts (same
+        contract as SqliteBackend.atomic_update). Retries up to 10 times
+        when the WATCH fires (a concurrent writer won); beyond that the
+        store is contended to the point of unusability and we fail closed.
+        """
+        redis_key = self._redis_key(namespace, key)
+        for attempt in range(10):
+            try:
+                self._command("WATCH", redis_key)
+                raw = self._command("GET", redis_key)
+                base = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw) \
+                    if raw is not None else default_factory()
+                value = mutator(base)
+                self._command("MULTI")
+                self._command("SET", redis_key, json.dumps(value))
+                results = self._command("EXEC")
+                if results is None:
+                    time.sleep(0.02 * (attempt + 1))  # tiny backoff, then re-WATCH
+                    continue
+                return value
+            finally:
+                try:
+                    self._command("UNWATCH")
+                except RedisUnavailable:
+                    pass  # connection already gone; the next command reconnects
+        raise RedisUnavailable(
+            f"atomic_update on {redis_key} contended {10} times -- "
+            f"giving up rather than guessing")
+
+    def pop(self, namespace, key):
+        """Atomic get-and-delete via one Lua script (EVAL)."""
+        reply = self._command("EVAL", self._POP_LUA, "1", self._redis_key(namespace, key))
+        if isinstance(reply, list):  # some proxies wrap; harmless either way
+            reply = reply[0] if reply else None
+        if reply is None:
+            return None
+        if isinstance(reply, bytes):
+            reply = reply.decode("utf-8")
+        return json.loads(reply)
+
+
 _backend = None
 
 
 def get_backend() -> StorageBackend:
     global _backend
     if _backend is None:
-        from common.config import STATE_BACKEND, STATE_DIR, SQLITE_PATH
+        from common.config import STATE_BACKEND, STATE_DIR, SQLITE_PATH, REDIS_URL
         kind = (STATE_BACKEND or "file").lower()
         if kind == "memory":
             _backend = MemoryBackend()
@@ -415,11 +716,12 @@ def get_backend() -> StorageBackend:
             _backend = FileBackend(STATE_DIR)
         elif kind == "sqlite":
             _backend = SqliteBackend(SQLITE_PATH)
+        elif kind == "redis":
+            _backend = RedisBackend(REDIS_URL)
         else:
             raise ValueError(
                 f"Unknown ZTNA_STATE_BACKEND={kind!r}. Supported: 'file', 'memory', "
-                f"'sqlite'. 'redis' is described in common/storage.py but not "
-                f"implemented."
+                f"'sqlite', 'redis'."
             )
     return _backend
 

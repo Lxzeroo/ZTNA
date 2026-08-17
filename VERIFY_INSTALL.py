@@ -62,6 +62,10 @@ CHECKS = [
     ("common/revocation.py", "legacy_revocation_imported", "Revocation legacy-file import wired"),
     ("common/token_store.py", "NAMESPACE", "Issued-token index on the state backend"),
     ("pdp/policies.json", "require_boot_integrity", "Boot-integrity policy flag shipped"),
+    # --- redis state backend pass (GAP-07, docs/HARDENING.md item 15) ---
+    ("common/storage.py", "class RedisBackend", "Redis shared-state backend present"),
+    ("common/storage.py", "RedisUnavailable", "Redis backend fails closed"),
+    ("common/config.py", "REDIS_URL", "Redis URL configurable"),
 ]
 
 REQUIRED_FILES = [
@@ -81,6 +85,8 @@ REQUIRED_FILES = [
     "common/tpm_quote.py", "common/signed_posture.py",
     # multi-instance / HA pass
     "common/audit_merge.py",
+    # redis state backend pass (GAP-07)
+    "docker-compose.redis-test.yml",
 ]
 
 # Markers that must be ABSENT -- these indicate a stale pre-hardening file.
@@ -124,7 +130,9 @@ def main():
         sys.exit(1)
 
     print(f"OK -- all {total} checks passed. This is a complete, correctly-wired v2.1.1 tree.")
-    print("\nNext: python -m unittest tests.test_ztna -v      (expect 78 tests, OK)")
+    print("\nNext: python -m unittest tests.test_ztna -v      "
+          "(expect 86 tests -- 8 Redis-backend tests skip unless "
+          "ZTNA_REDIS_URL points at a live server, OK)")
     sys.exit(0)
 
 

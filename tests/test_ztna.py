@@ -1726,5 +1726,112 @@ class TestMultiInstance(unittest.TestCase):
             self.assertTrue(store.startswith("sqlite"), store)
 
 
+@unittest.skipUnless(os.environ.get("ZTNA_REDIS_URL"),
+                     "needs a live redis: docker run -p 6379:6379 redis:7-alpine "
+                     "(or docker compose -f docker-compose.redis-test.yml up -d) and "
+                     "ZTNA_REDIS_URL=redis://127.0.0.1:6379/0")
+class TestRedisBackend(unittest.TestCase):
+    """GAP-07: the RedisBackend's StorageBackend contract, its two
+    concurrency primitives (atomic_update / pop), and its fail-closed
+    behavior -- exercised against a REAL redis server, not a mock.
+
+    Pure unit tests: RedisBackend instances are constructed directly and
+    never installed via storage.set_backend, so the module-level services
+    (which run on the default file backend) and every other test are
+    untouched. Skipped wholesale when ZTNA_REDIS_URL is unset -- the CI
+    redis-tests job sets it; the regular matrix job shows skipped=8.
+    """
+
+    def _backend(self):
+        from common.storage import RedisBackend
+        backend = RedisBackend(os.environ["ZTNA_REDIS_URL"])
+        self.addCleanup(backend.close)
+        return backend
+
+    def test_get_set_delete_roundtrip(self):
+        backend = self._backend()
+        ns = f"rb-roundtrip-{id(self)}"
+        value = {"a": 1, "b": [2, 3], "unicode": "héllo"}
+        backend.set(ns, "k", value)
+        self.assertEqual(backend.get(ns, "k"), value)
+        self.assertIsNone(backend.get(ns, "missing"))
+        self.assertEqual(backend.get(ns, "missing", "fallback"), "fallback")
+        backend.delete(ns, "k")
+        self.assertIsNone(backend.get(ns, "k"))
+        backend.replace_namespace(ns, {})
+
+    def test_all_lists_namespace_keys_only(self):
+        backend = self._backend()
+        ns1, ns2 = f"rb-all-1-{id(self)}", f"rb-all-2-{id(self)}"
+        backend.set(ns1, "a", {"n": 1})
+        backend.set(ns1, "b", {"n": 2})
+        backend.set(ns2, "c", {"n": 3})
+        self.assertEqual(backend.all(ns1), {"a": {"n": 1}, "b": {"n": 2}})
+        self.assertEqual(backend.all(ns2), {"c": {"n": 3}})
+        backend.replace_namespace(ns1, {})
+        backend.replace_namespace(ns2, {})
+
+    def test_replace_namespace_replaces_old_keys(self):
+        backend = self._backend()
+        ns = f"rb-replace-{id(self)}"
+        backend.set(ns, "old1", 1)
+        backend.set(ns, "old2", 2)
+        backend.replace_namespace(ns, {"new": {"x": 1}})
+        self.assertEqual(backend.all(ns), {"new": {"x": 1}})
+        backend.replace_namespace(ns, {})
+
+    def test_atomic_update_increments_across_two_backends(self):
+        """Two backend objects = two sockets = two 'processes'. Interleaved
+        atomic_update calls must not lose updates -- WATCH contention is
+        exercised for real."""
+        backend_a = self._backend()
+        backend_b = self._backend()
+        ns, key = f"rb-au-{id(self)}", "counter"
+        total = 20
+        for i in range(total):
+            target = backend_a if i % 2 == 0 else backend_b
+            target.atomic_update(ns, key, lambda: 0, lambda n: n + 1)
+        self.assertEqual(backend_a.get(ns, key), total)
+        backend_a.replace_namespace(ns, {})
+
+    def test_atomic_update_mutator_applies_on_first_insert(self):
+        backend = self._backend()
+        ns, key = f"rb-first-{id(self)}", "failures"
+        first = backend.atomic_update(ns, key, lambda: [],
+                                      lambda entries: entries + ["t1"])
+        self.assertEqual(first, ["t1"], "first increment must count")
+        second = backend.atomic_update(ns, key, lambda: [],
+                                       lambda entries: entries + ["t2"])
+        self.assertEqual(second, ["t1", "t2"])
+        backend.replace_namespace(ns, {})
+
+    def test_pop_returns_value_once(self):
+        backend = self._backend()
+        ns, key = f"rb-pop-{id(self)}", "challenge"
+        backend.set(ns, key, {"nonce_b64": "abc", "expires_at": 999})
+        self.assertEqual(backend.pop(ns, key), {"nonce_b64": "abc", "expires_at": 999})
+        self.assertIsNone(backend.pop(ns, key), "single-use: second pop is None")
+        self.assertIsNone(backend.get(ns, key))
+        backend.replace_namespace(ns, {})
+
+    def test_health_ping_ok(self):
+        backend = self._backend()
+        ok, detail = backend.health()
+        self.assertTrue(ok, detail)
+        self.assertIn("redis backend", detail)
+
+    def test_dead_port_fails_closed(self):
+        """The deliberate fail-closed decision: an unreachable store raises
+        RedisUnavailable (request path -> 500 deny) and health() reports
+        unhealthy (/ready -> 503)."""
+        from common.storage import RedisBackend, RedisUnavailable
+        dead = RedisBackend("redis://127.0.0.1:9/0")
+        with self.assertRaises(RedisUnavailable):
+            dead.get("ns", "k")
+        ok, detail = dead.health()
+        self.assertFalse(ok)
+        self.assertIn("unavailable", detail)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

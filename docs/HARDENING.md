@@ -315,6 +315,53 @@ cache remains per-process (the last in-memory request-path state).
 (valid chain, byte-identical re-merge, per-segment integrity), plus the
 CLI smoke in deploy/README.md.
 
+## Redis state backend pass (GAP-07)
+
+### 15. The shared store was one SQLite file, not a network service
+
+**Was:** the HA pass's shared state lived in a single SQLite database --
+a single write point on one host's disk (WAL mode, busy_timeout), which
+`docs/BUG_GAP_ROADMAP.md` tracked as GAP-07's missing redis backend.
+
+**Now:** `common/storage.py` gains `RedisBackend` behind the SAME
+`StorageBackend` interface: a minimal RESP2 client over stdlib sockets
+(no new dependency -- SET/GET/DEL/SCAN/MULTI/EXEC/WATCH/UNWATCH/PING/
+SELECT/EVAL, AUTH from the URL password only), one connection per
+thread, lazy reconnect. It exposes the same two concurrency primitives
+as sqlite -- `atomic_update` (WATCH/GET/mutate/MULTI/SET/EXEC with a
+retry loop; the mutator applies on first insert) and `pop` (one fixed
+Lua script: atomic GET+DEL) -- and the capability gate in
+`common/rate_limiter.py` / `idp/device_registry.py` now keys on those
+primitives rather than on the backend type, so rate-limit lockouts and
+enrollment challenges share across instances identically on either
+backend. `ZTNA_STATE_BACKEND=redis` + `ZTNA_REDIS_URL` select and point
+it.
+
+**Honest scope (deliberate fail-closed decision, per this module's own
+demand):** an unreachable store raises `RedisUnavailable` -- the request
+path surfaces 500 (deny), never a silently-empty revocation list -- and
+`health()` reports unhealthy, which `/ready` folds into a 503. The RESP
+client covers a deliberately small command surface and is verified
+against redis 7 only; no TLS (`rediss://` unsupported), no
+cluster/Sentinel; SCAN-based `all()` and the `replace_namespace`
+MULTI/EXEC batch are not snapshot-atomic against concurrent writers
+(sqlite's BEGIN IMMEDIATE is stronger) -- all current callers of those
+paths are reset/admin/CLI operations, not hot request paths. GAP-03
+(PostgreSQL) is closed by re-scope rather than implementation:
+devices/sessions/revocation already share the backend from the HA pass,
+users/roles were never in `common/storage.py` (an import-time dict in
+`idp/users_db.py`; the real directory path is LDAP, GAP-14), so a
+Postgres-specific backend would add a dependency without adding a
+capability sqlite/redis don't provide -- see the rationale in
+`docs/BUG_GAP_ROADMAP.md`.
+
+**Verify:** `tests/test_ztna.py::TestRedisBackend` (8 tests against a
+live redis -- `docker compose -f docker-compose.redis-test.yml up -d`,
+`ZTNA_REDIS_URL=redis://127.0.0.1:6379/0`), including two-backend
+atomic_update with no lost updates and the dead-port fail-closed test;
+the CI `redis-tests` job runs the whole suite with a redis service
+container.
+
 ## Explicitly NOT addressed in this pass (named, not silently skipped)
 
 - **TOFU device enrollment** (`idp/device_registry.py`): first enrollment
@@ -359,7 +406,9 @@ CLI smoke in deploy/README.md.
 
 The original suite was 19 tests (`docs/TEST_RESULTS.md`). The hardening
 revision raised it to 39 (`docs/TEST_RESULTS_HARDENED.md`), the
-production-readiness pass to 57, the device-trust pass to 73, and the
-multi-instance/HA pass adds `TestMultiInstance` for a total of 78 -- see
-`tests/test_ztna.py` for the current full list and
-`docs/TEST_RESULTS_CURRENT.md` for the most recent captured run.
+production-readiness pass to 57, the device-trust pass to 73, the
+multi-instance/HA pass to 78, and the redis-backend pass adds
+`TestRedisBackend` (8 tests, gated on a live redis via
+`ZTNA_REDIS_URL`) for a total of 86 -- see `tests/test_ztna.py` for the
+current full list and `docs/TEST_RESULTS_CURRENT.md` for the most recent
+captured run.

@@ -11,14 +11,15 @@ avoids a disk write on every failed login attempt (which would itself be a
 mild DoS amplification vector).
 
 HA pass (see docs/HARDENING.md item 13): the in-memory assumption above is
-true only for a single IdP. When `ZTNA_STATE_BACKEND=sqlite`, this module
-stores the same per-username record in the shared backend's "rate_limits"
-namespace instead, updated through SqliteBackend.atomic_update so two
-instances cannot lose each other's failure counts -- an attacker rotating
-across N IdPs no longer gets N times the attempts. The file/memory
-backends deliberately keep the in-memory path: multi-instance deployments
-must use sqlite, and the zero-write default (and its DoS-amplification
-rationale) is preserved for the classroom demo.
+true only for a single IdP. When the backend is shared (sqlite or redis),
+this module stores the same per-username record in the backend's
+"rate_limits" namespace instead, updated through the backend's
+atomic_update so two instances cannot lose each other's failure counts --
+an attacker rotating across N IdPs no longer gets N times the attempts.
+The file/memory backends deliberately keep the in-memory path:
+multi-instance deployments must use a shared backend, and the zero-write
+default (and its DoS-amplification rationale) is preserved for the
+classroom demo.
 
 Keyed on username only (not username+IP) deliberately: locking a specific
 account after repeated failures protects that account regardless of which
@@ -41,12 +42,18 @@ _state = {}
 
 
 def _shared_backend():
-    """The SqliteBackend when ZTNA_STATE_BACKEND=sqlite, else None -- the
-    gate between the shared-store path and the historical in-memory path.
+    """A shared-state backend (sqlite or redis), else None -- the gate
+    between the shared-store path and the historical in-memory path.
+
+    Gated on the two atomicity primitives the shared path needs rather
+    than on a backend type: SqliteBackend and RedisBackend both expose
+    atomic_update and pop, MemoryBackend and FileBackend expose neither.
     Deliberately checked at runtime (tests swap backends in-process)."""
-    from common.storage import SqliteBackend, get_backend
+    from common.storage import get_backend
     backend = get_backend()
-    return backend if isinstance(backend, SqliteBackend) else None
+    if hasattr(backend, "atomic_update") and hasattr(backend, "pop"):
+        return backend
+    return None
 
 
 def _get(username: str) -> dict:

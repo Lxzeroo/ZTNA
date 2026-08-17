@@ -25,23 +25,29 @@ These aren't small diffs; each is a multi-day-to-multi-week effort on its
 own, and a rushed version would be worse than an honest gap. Grouped by
 the report's Fix Priority order:
 
-### Phase 1 -- storage & scale (Fix Priority #3, #7 in report: GAP-03, GAP-07)
+### Phase 1 -- storage & scale (Fix Priority #3, #7 in report: GAP-03, GAP-07) -- DONE
 
-Partially addressed by the HA pass (2026-08-17): a shared backend now
-exists in the form of `common/storage.py::SqliteBackend` (stdlib
-sqlite3, WAL) -- revocation, the issued-token index, rate-limit
-lockouts, enrollment challenges and the device registry all share it
-under `ZTNA_STATE_BACKEND=sqlite`, with `atomic_update`/`pop` documenting
-the concurrency contract a Redis/Postgres backend must honor.
+Both items closed across the HA pass and the redis-backend pass
+(2026-08-17). The shared store is now a deployment choice: `file`
+(default), `sqlite` (WAL, single host), or `redis` (a real network
+service) -- all behind `common/storage.py`'s `StorageBackend` interface,
+with `atomic_update`/`pop` documenting the concurrency contract.
 
-- **GAP-03**: Move users/roles/devices/sessions off `common/storage.py`'s
-  file/memory backends onto PostgreSQL. Still future -- sqlite is a
-  single write point, not a distributed store.
-- **GAP-07**: Implement the `redis` backend that `common/storage.py`
-  documents as "shaped for but not implemented". Still future -- the
-  interface contract and the two atomic primitives are now proven against
-  a real shared backend, so a Redis implementation would be mechanical.
-  GAP-03 and GAP-07 should probably be one migration, not two.
+- **GAP-03** -- CLOSED BY RE-SCOPE, not by Postgres. The premise no
+  longer matches the code: devices/sessions/revocation already share the
+  state backend, and users/roles were never in `common/storage.py` at
+  all (an import-time dict in `idp/users_db.py`; the real directory path
+  is LDAP = GAP-14). A Postgres-specific backend would add a dependency
+  and a running server without adding a capability sqlite/redis don't
+  provide at this scale. If a real deployment outgrows redis, the
+  interface contract is the migration path -- recorded here rather than
+  shipped as a fake diff.
+- **GAP-07** -- DONE. `RedisBackend` (see `docs/HARDENING.md` item 15):
+  zero-dependency RESP2 client, `atomic_update` via WATCH/MULTI/EXEC,
+  `pop` via a fixed Lua script, deliberate fail-closed behavior
+  (`RedisUnavailable` -> 500 deny / `/ready` 503). Verified by
+  `TestRedisBackend` against a real redis 7 (CI `redis-tests` job,
+  `docker-compose.redis-test.yml`).
 
 ### Phase 2 -- visibility (Fix Priority #4 area: GAP-04, GAP-05, GAP-06)
 - **GAP-04**: Web admin portal (users, devices, policies, resources,
@@ -90,8 +96,8 @@ the concurrency contract a Redis/Postgres backend must honor.
 
 ## Suggested order
 
-1. Phase 1 (storage) first -- almost everything else in Phase 2-4 either
-   assumes a real DB/shared state or gets much easier once one exists.
+1. ~~Phase 1 (storage) first~~ -- DONE (HA pass + redis-backend pass);
+   the shared store exists, so everything below can build on it.
 2. Phase 2 (visibility), since GAP-04's admin portal is also where GAP-15
    (session management) naturally lands.
 3. Phase 3 and Phase 4 in parallel -- they don't depend on each other,

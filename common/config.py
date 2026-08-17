@@ -150,7 +150,8 @@ POLICIES_FILE = os.path.join(PROJECT_ROOT, "pdp", "policies.json")
 
 # --- State backend (production-readiness revision) ---
 # Where request-path state (revocation list, login failure counts, device
-# registry) lives. "file" reproduces the historical single-host behaviour.
+# registry) lives. "file" reproduces the historical single-host behaviour;
+# "sqlite" (HA pass) and "redis" (GAP-07) share it across instances.
 # See common/storage.py for why this is now an explicit choice, and
 # docs/HARDENING.md for what must change before running >1 instance.
 STATE_BACKEND = os.environ.get("ZTNA_STATE_BACKEND", "file")
@@ -161,6 +162,12 @@ STATE_DIR = os.environ.get("ZTNA_STATE_DIR", os.path.join(LOG_DIR, "state"))
 # that network filesystems (NFS/SMB) do not provide reliably -- see
 # common/storage.py and deploy/README.md's HA section.
 SQLITE_PATH = os.environ.get("ZTNA_SQLITE_PATH", os.path.join(STATE_DIR, "ztna_state.db"))
+
+# Where the redis backend connects when ZTNA_STATE_BACKEND=redis (GAP-07).
+# redis://[password@]host:port/db -- parsed with urllib.parse. The RESP2
+# client in common/storage.py speaks no TLS (rediss:// is out of scope):
+# keep redis on a trusted network or tunnel it.
+REDIS_URL = os.environ.get("ZTNA_REDIS_URL", "redis://127.0.0.1:6379/0")
 
 DEVICE_REGISTRY_PATH = os.path.join(STATE_DIR, "devices.json")
 

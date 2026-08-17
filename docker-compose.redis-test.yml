@@ -1,0 +1,10 @@
+# Test-only redis for the RedisBackend tests (GAP-07). Run:
+#   docker compose -f docker-compose.redis-test.yml up -d
+# then:
+#   ZTNA_REDIS_URL=redis://127.0.0.1:6379/0 python -m unittest tests.test_ztna -v
+# (test_ztna.py::TestRedisBackend skips cleanly when ZTNA_REDIS_URL is unset.)
+services:
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"

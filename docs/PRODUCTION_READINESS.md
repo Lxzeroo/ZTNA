@@ -228,11 +228,15 @@ is revoked".
 
 **Verify:** `TestStorageBackend`.
 
-**Scope:** the Redis backend is described and shaped for, not implemented.
-Every operation is a key/value get/set/delete precisely so it can be added
-without touching callers. Implementing it also forces an explicit
-fail-open/fail-closed decision when the shared store is unreachable — that
-decision should be made deliberately, not inherited.
+**Scope:** the Redis backend was described and shaped for, not implemented,
+when this was written — it has since landed (GAP-07, see
+`docs/HARDENING.md` item 15): a zero-dependency RESP2 client in
+`common/storage.py`, selected with `ZTNA_STATE_BACKEND=redis`. The
+fail-open/fail-closed decision called for below has now been made
+deliberately: the redis backend FAILS CLOSED — an unreachable store
+raises `RedisUnavailable`, surfacing as 500 (deny) on the request path
+and as an unhealthy `state_store` check in `/ready` (503), never as a
+silently-empty revocation list.
 
 ---
 

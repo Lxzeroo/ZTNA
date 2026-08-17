@@ -46,20 +46,37 @@ Gateway instances over one shared database.
 |---|---|---|
 | Revocation list | `common/revocation.py` | backend namespace `revocations` |
 | Issued-token index | `common/token_store.py` | backend namespace `issued_tokens` |
-| Login lockouts | `common/rate_limiter.py` | backend namespace `rate_limits` (sqlite only) |
-| Device registry + enrollment challenges | `idp/device_registry.py` | namespaces `devices` / `challenges` (challenges sqlite only) |
+| Login lockouts | `common/rate_limiter.py` | backend namespace `rate_limits` (shared backends only) |
+| Device registry + enrollment challenges | `idp/device_registry.py` | namespaces `devices` / `challenges` (challenges shared backends only) |
 | Audit trail | `common/audit_log.py` | per-instance segments + `common/audit_merge.py` |
 
 ### Required environment on every instance
 
 ```
-ZTNA_STATE_BACKEND=sqlite
+ZTNA_STATE_BACKEND=sqlite          # or redis (GAP-07) -- see below
 ZTNA_STATE_DIR=<same path on all hosts>     # one local disk, NOT NFS/SMB --
                                             # WAL relies on filesystem locking
 ZTNA_AUDIT_SEGMENTED=1
 ZTNA_AUDIT_SEGMENT_DIR=<per-host path>      # each instance writes its OWN segment
 ZTNA_INSTANCE_ID=<optional, stable name>    # defaults to hostname-pid-random
 ```
+
+With `ZTNA_STATE_BACKEND=redis` the store becomes a real network service
+instead of a shared file:
+
+```
+ZTNA_STATE_BACKEND=redis
+ZTNA_REDIS_URL=redis://10.0.0.10:6379/0    # one shared server for all hosts
+```
+
+The redis backend (GAP-07) speaks RESP2 over stdlib sockets -- no new
+dependency -- and provides the same `atomic_update`/`pop` concurrency
+primitives as sqlite, so rate-limit lockouts and challenges share across
+instances identically. It FAILS CLOSED: an unreachable store surfaces as
+500 (deny) on the request path and an unhealthy `state_store` in
+`/ready`. Honest limits: no TLS (`rediss://` unsupported -- keep redis on
+a trusted network or tunnel it), no cluster/Sentinel, verified against
+redis 7 only.
 
 The `sqlite` backend is stdlib (no new dependency), WAL-mode, with a
 busy_timeout so concurrent writers from other processes wait instead of
@@ -121,10 +138,10 @@ livenessProbe:
   The interface exists to move it; it is the last in-memory request-path
   state.
 - SQLite is a single write point, not a distributed store -- fine at
-  classroom scale; a real deployment would swap the backend (the
-  `StorageBackend` interface was shaped for exactly that, and
-  `SqliteBackend.atomic_update`/`pop` document the concurrency contract a
-  Redis/Postgres backend must honor -- see GAP-07 in
-  `docs/BUG_GAP_ROADMAP.md`).
+  classroom scale; `ZTNA_STATE_BACKEND=redis` is the real-shared-store
+  swap (GAP-07, implemented -- see `docs/HARDENING.md` item 15), with
+  the same `atomic_update`/`pop` concurrency contract as sqlite.
 - SQLite WAL over NFS/SMB is NOT supported (filesystem locking is
   unreliable); keep `ZTNA_STATE_DIR` on a local disk.
+- The redis backend speaks plain RESP2: no TLS, no cluster/Sentinel --
+  a production redis on an untrusted network must be tunneled.

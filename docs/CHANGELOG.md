@@ -1,5 +1,49 @@
 # Changelog / Bug Fix Log
 
+## Feature: Redis state backend pass (GAP-07)
+
+Closes GAP-07 and re-scopes GAP-03 out of existence (see
+`docs/BUG_GAP_ROADMAP.md` Phase 1). Test count 78 -> 86: `TestRedisBackend`,
+8 tests gated on a live redis via `ZTNA_REDIS_URL` (skip cleanly without
+one); a new CI `redis-tests` job runs the full suite against a redis
+service container. Full Was/Now/Verify: `docs/HARDENING.md` item 15.
+
+**`RedisBackend` in `common/storage.py`** -- behind the same
+`StorageBackend` interface as sqlite, selected with
+`ZTNA_STATE_BACKEND=redis` / `ZTNA_REDIS_URL`. Zero new dependencies: a
+minimal RESP2 client over stdlib sockets (SET/GET/DEL/SCAN/MULTI/EXEC/
+WATCH/UNWATCH/PING/SELECT/EVAL; AUTH only from a URL password), one
+connection per thread, lazy reconnect. The two concurrency primitives
+match sqlite's contract exactly: `atomic_update` via WATCH/GET/mutate/
+MULTI/SET/EXEC with a 10-retry backoff loop (mutator applies on first
+insert), `pop` via one fixed Lua script (atomic GET+DEL). The
+shared-backend gate in `common/rate_limiter.py` and
+`idp/device_registry.py` now keys on those primitives (hasattr) instead
+of on the sqlite type, so lockouts and challenges share across IdP
+instances identically on either backend.
+
+**Fail-closed, decided deliberately** (the storage docstring demanded the
+decision be made explicitly): an unreachable store raises
+`RedisUnavailable` -- 500 (deny) on the request path, never a
+silently-empty revocation list -- and `/ready` reports an unhealthy
+`state_store` (503).
+
+**Honest scope (not hidden):** RESP2 only, no TLS (`rediss://`
+unsupported), no cluster/Sentinel, verified against redis 7; SCAN-based
+`all()` and the `replace_namespace` MULTI/EXEC batch are not
+snapshot-atomic against concurrent writers (all current callers are
+reset/admin/CLI paths). `docker-compose.redis-test.yml` at repo root
+stands up a throwaway redis for the gated tests.
+
+**GAP-03 closed by re-scope, not by Postgres:** its premise no longer
+matches the code -- devices/sessions/revocation already share the state
+backend since the HA pass, and users/roles were never in
+`common/storage.py` (an import-time dict in `idp/users_db.py`; the real
+directory path is LDAP = GAP-14). A Postgres-specific backend would add
+a dependency (psycopg2 + a running server) without adding a capability
+sqlite/redis don't already provide at this scale. The roadmap records
+the rationale rather than a fake diff.
+
 ## Feature: multi-instance / HA pass
 
 Closes README limitation #3 in three moves. Test count 73 -> 78
