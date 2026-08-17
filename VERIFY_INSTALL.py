@@ -45,6 +45,15 @@ CHECKS = [
     ("idp/device_registry.py", "STATUS_PENDING", "Device enrollment requires approval"),
     ("pdp/policy_engine.py", "max_auth_age", "PDP enforces step-up freshness"),
     ("gateway/gateway_server.py", "token_requires_proof", "Gateway enforces token binding"),
+    # --- device-trust pass (docs/HARDENING.md "Measured-boot ... pass") ---
+    ("agent/device_attestation.py", "Tbsip_Submit_Command", "Agent reads PCRs via the Windows TBS API"),
+    ("agent/device_attestation.py", "/sys/kernel/security/tpm0/pcrs", "Agent reads PCRs via Linux sysfs"),
+    ("idp/idp_server.py", "tpm_quote", "IdP verifies measured-boot quotes"),
+    ("idp/idp_server.py", "signed_posture", "IdP verifies signed posture reports"),
+    ("pdp/policy_engine.py", "require_boot_integrity", "PDP enforces boot-integrity policy"),
+    ("pdp/policy_engine.py", "require_signed_posture", "PDP enforces signed-posture policy"),
+    ("common/jwt_utils.py", "boot_integrity", "Tokens carry the boot_integrity claim"),
+    ("common/jwt_utils.py", "posture_verified", "Tokens carry the posture_verified claim"),
 ]
 
 REQUIRED_FILES = [
@@ -60,6 +69,8 @@ REQUIRED_FILES = [
     "tools/backup_audit_log.py", "tools/check_no_secrets.py",
     "docs/PRODUCTION_READINESS.md", "docs/KEY_ROTATION.md",
     "LICENSE", ".github/workflows/ci.yml",
+    # device-trust pass
+    "common/tpm_quote.py", "common/signed_posture.py",
 ]
 
 # Markers that must be ABSENT -- these indicate a stale pre-hardening file.
@@ -103,7 +114,7 @@ def main():
         sys.exit(1)
 
     print(f"OK -- all {total} checks passed. This is a complete, correctly-wired v2.1.1 tree.")
-    print("\nNext: python -m unittest tests.test_ztna -v      (expect 52 tests, OK)")
+    print("\nNext: python -m unittest tests.test_ztna -v      (expect 73 tests, OK)")
     sys.exit(0)
 
 

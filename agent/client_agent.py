@@ -37,11 +37,12 @@ import requests
 # on every call in this module, so urllib3's InsecureRequestWarning
 # suppression is no longer needed.
 
-from common.config import IDP_HOST, IDP_PORT, GATEWAY_HOST, GATEWAY_PORT, CA_CERT_PATH
+from common.config import (IDP_HOST, IDP_PORT, GATEWAY_HOST, GATEWAY_PORT, CA_CERT_PATH,
+                            BOOT_INTEGRITY_ENABLED, SIGNED_POSTURE_ENABLED)
 from common.totp import current_totp
 from common.tls_utils import scheme as _tls_scheme
 from common import token_binding
-from agent.device_posture import compute_trust_score
+from agent.device_posture import compute_trust_score, build_signed_posture_report
 from agent import device_attestation
 
 _SCHEME = _tls_scheme()
@@ -62,22 +63,46 @@ def _demo_secret_lookup(username: str) -> str:
     return USERS[username]["totp_secret"]
 
 
-def _do_attestation(device_id: str):
+def _do_attestation(device_id: str, simulate_compromised: bool = False):
     """Enroll this device's attestation key (idempotent) with the IdP, then
     complete a fresh challenge-response proving possession of the private
-    key. Returns the base64 signature to submit with /login, or None if
-    attestation could not be completed."""
+    key. Alongside the signature, builds the measured-boot PCR quote and
+    the signed posture report, all three bound to the SAME single-use
+    challenge nonce (device-trust revision -- see common/tpm_quote.py and
+    common/signed_posture.py).
+
+    Returns a dict {"attestation_signature", "pcr_quote", "posture_report"};
+    any piece may be None when it could not be produced (no TPM, pending
+    approval, signing failure), and the login proceeds without it exactly
+    as before this feature existed."""
+    result = {"attestation_signature": None, "pcr_quote": None, "posture_report": None}
     try:
         enroll_info = device_attestation.ensure_enrolled(device_id)
         mode = enroll_info["mode"]
+        hardware_backed = enroll_info["hardware_backed"]
         print(f"[agent] device attestation key ready (mode={mode}, "
-              f"hardware_backed={enroll_info['hardware_backed']})")
+              f"hardware_backed={hardware_backed})")
 
-        enroll_resp = requests.post(f"{IDP_URL}/enroll", json={
+        enroll_body = {
             "device_id": device_id,
             "public_key_pem": enroll_info["public_key_pem"],
-            "hardware_backed": enroll_info["hardware_backed"],
-        }, verify=_VERIFY, timeout=5)
+            "hardware_backed": hardware_backed,
+        }
+        # Measured-boot reference capture happens AS PART OF enrollment, not
+        # as a separate admin step. The enrollment quote signs a
+        # client-generated nonce: no server challenge exists yet, and the
+        # reference is trust-on-first-use by design (common/tpm_quote.py).
+        if BOOT_INTEGRITY_ENABLED:
+            client_nonce = base64.b64encode(secrets.token_bytes(32)).decode("ascii")
+            enroll_quote = device_attestation.build_pcr_quote(
+                device_id, client_nonce, hardware_backed)
+            if enroll_quote:
+                enroll_body["pcr_quote"] = enroll_quote
+                print("[agent] measured-boot PCRs read OK -- sending boot-integrity "
+                      "reference quote with enrollment")
+
+        enroll_resp = requests.post(f"{IDP_URL}/enroll", json=enroll_body,
+                                    verify=_VERIFY, timeout=5)
 
         # 202 = enrolled but awaiting administrator approval. Say so plainly
         # and print the exact command needed, rather than letting the user
@@ -90,23 +115,33 @@ def _do_attestation(device_id: str):
             print(f"[agent]     python -m tools.manage_devices --approve {device_id}")
             print(f"[agent] until then this device cannot attest, and resources "
                   f"requiring attestation will deny access.")
-            return None
+            return result
 
         chal = requests.post(f"{IDP_URL}/challenge", json={"device_id": device_id},
                               verify=_VERIFY, timeout=5)
         if chal.status_code != 200:
             print(f"[agent] attestation challenge failed: {chal.status_code} {chal.text} "
                   f"-- continuing without attestation")
-            return None
+            return result
         nonce_b64 = chal.json()["nonce"]
 
-        signature_b64 = device_attestation.sign_nonce(
-            device_id, nonce_b64, enroll_info["hardware_backed"]
+        result["attestation_signature"] = device_attestation.sign_nonce(
+            device_id, nonce_b64, hardware_backed
         )
-        return signature_b64
+
+        if BOOT_INTEGRITY_ENABLED:
+            result["pcr_quote"] = device_attestation.build_pcr_quote(
+                device_id, nonce_b64, hardware_backed)
+        if SIGNED_POSTURE_ENABLED:
+            result["posture_report"] = build_signed_posture_report(
+                device_id, nonce_b64, hardware_backed,
+                simulate_compromised=simulate_compromised)
+            if result["posture_report"]:
+                print("[agent] posture report signed and bound to this login's challenge")
+        return result
     except Exception as e:  # noqa: BLE001
         print(f"[agent] attestation unavailable ({e}) -- continuing without it")
-        return None
+        return result
 
 
 def authenticate(username: str, password: str, demo: bool, simulate_compromised: bool,
@@ -121,16 +156,22 @@ def authenticate(username: str, password: str, demo: bool, simulate_compromised:
         otp = input("Enter 6-digit authenticator code: ").strip()
 
     device_id = device_attestation.get_local_device_id()
-    attestation_signature = _do_attestation(device_id) if use_attestation else None
+    attestation = _do_attestation(device_id, simulate_compromised) if use_attestation else {}
 
-    resp = requests.post(f"{IDP_URL}/login", json={
+    body = {
         "username": username,
         "password": password,
         "otp": otp,
         "device_trust_score": posture["score"],
         "device_id": device_id,
-        "attestation_signature": attestation_signature,
-    }, verify=_VERIFY, timeout=5)
+        "attestation_signature": attestation.get("attestation_signature"),
+    }
+    if attestation.get("pcr_quote"):
+        body["pcr_quote"] = attestation["pcr_quote"]
+    if attestation.get("posture_report"):
+        body["posture_report"] = attestation["posture_report"]
+
+    resp = requests.post(f"{IDP_URL}/login", json=body, verify=_VERIFY, timeout=5)
 
     if resp.status_code != 200:
         print(f"[agent] AUTH FAILED: {resp.status_code} {resp.json()}")
@@ -139,7 +180,9 @@ def authenticate(username: str, password: str, demo: bool, simulate_compromised:
     claims = data["claims"]
     attested = claims.get("attested", False)
     bound = bool(claims.get("cnf"))
-    print(f"[agent] authenticated OK (attested={attested}, token_bound={bound}), "
+    print(f"[agent] authenticated OK (attested={attested}, token_bound={bound}, "
+          f"boot_integrity={claims.get('boot_integrity')}, "
+          f"posture_verified={claims.get('posture_verified')}), "
           f"token expires in {data['expires_in']}s")
     if bound:
         print("[agent] token is bound to this device's key -- it cannot be used elsewhere")

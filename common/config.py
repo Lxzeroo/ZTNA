@@ -67,6 +67,8 @@ RESOURCES = {
         "min_device_trust": 50,
         "require_attestation": False,
         "require_mtls": True,
+        "require_boot_integrity": False,
+        "require_signed_posture": False,
     },
     "finance-app": {
         "host": FINANCE_APP_HOST,
@@ -77,6 +79,8 @@ RESOURCES = {
         "min_device_trust": 80,
         "require_attestation": True,
         "require_mtls": True,
+        "require_boot_integrity": False,
+        "require_signed_posture": False,
     },
 }
 
@@ -179,6 +183,31 @@ PROOF_MAX_AGE_SECONDS = int(os.environ.get("ZTNA_PROOF_MAX_AGE_SECONDS", "30"))
 # that they hold a valid token. Enforced per-resource via
 # `max_auth_age_seconds` in pdp/policies.json.
 STEP_UP_ENABLED = os.environ.get("ZTNA_STEP_UP", "1") not in ("0", "false", "False")
+
+# --- Measured-boot attestation + signed posture (device-trust revision) ---
+# Closes the "device trust score is self-reported" limitation in two halves
+# (see docs/HARDENING.md's measured-boot pass section):
+#
+#   BOOT_INTEGRITY_ENABLED  the agent sends a signed snapshot of TPM PCRs 0-7
+#                           (read via the Windows TBS API / Linux sysfs, no new
+#                           dependencies); the IdP compares it against the
+#                           reference captured at enrollment and bakes a
+#                           `boot_integrity` claim into the token.
+#   SIGNED_POSTURE_ENABLED  the agent's posture report (score + checks) is
+#                           signed with the enrolled device key and bound to
+#                           the IdP's single-use challenge nonce, so it cannot
+#                           be forged or replayed; the IdP bakes a
+#                           `posture_verified` claim into the token.
+#
+# Both default ON because they only ever strengthen a login (an unverified
+# report behaves exactly like the pre-feature plain score). Set to 0 only to
+# reproduce the old behaviour, or on hosts where the extra round-trips are a
+# problem. Per-resource enforcement is separate, in pdp/policies.json
+# (require_boot_integrity / require_signed_posture, both default off because
+# CI/dev hosts lack TPMs); preflight warns when a resource requires a feature
+# whose toggle is off.
+BOOT_INTEGRITY_ENABLED = os.environ.get("ZTNA_BOOT_INTEGRITY", "1") not in ("0", "false", "False")
+SIGNED_POSTURE_ENABLED = os.environ.get("ZTNA_SIGNED_POSTURE", "1") not in ("0", "false", "False")
 
 # --- Key rotation (production-readiness revision) ---
 # Certificate/key lifetimes. Short by production standards on purpose: a

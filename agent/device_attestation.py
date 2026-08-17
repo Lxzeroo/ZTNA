@@ -41,6 +41,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -259,6 +260,211 @@ def _fallback_public_key_pem(device_id: str) -> str:
 def _fallback_sign(device_id: str, nonce: bytes) -> bytes:
     key = _fallback_load_key(device_id)
     return key.sign(nonce, padding.PKCS1v15(), hashes.SHA256())
+
+
+# ---------------------------------------------------------------------------
+# Measured-boot PCR reading (device-trust revision)
+# ---------------------------------------------------------------------------
+#
+# PCR values are written by firmware and the boot chain BEFORE this process
+# exists, and user-mode code cannot rewrite them -- it can only read them.
+# Reading them therefore produces a measurement of boot state that the agent
+# itself cannot fake, which is exactly what the self-reported posture score
+# needed: an independent axis. The values are then signed with the enrolled
+# device key (build_pcr_quote below) and checked against the reference the
+# IdP captured at enrollment (common/tpm_quote.py).
+#
+# Reading is done through the platform's own interfaces rather than a TSS
+# library: raw TPM2_PCR_Read through the Windows TBS API via ctypes, and
+# /sys/kernel/security/tpm0/pcrs on Linux. No new dependency. This is a
+# measured-boot stand-in, NOT a full TPM2_Quote signed inside the TPM --
+# see docs/DEVICE_ATTESTATION.md section 8 for the honest scope.
+# ---------------------------------------------------------------------------
+
+def _windows_read_pcrs():
+    """Read PCRs 0-7 (SHA-256 bank) on Windows via the TBS API.
+
+    Submits a raw TPM2_PCR_Read command (no sessions) through
+    Tbsip_Submit_Command and parses the TPML_DIGEST response with stdlib
+    struct. Returns a list of 8 lowercase hex digests, or None on any
+    failure -- no TPM, TBS unavailable, restricted access, unexpected
+    response shape. The caller treats None as "boot integrity unavailable",
+    never as a crash.
+    """
+    import ctypes
+    import struct
+
+    try:
+        tbs = ctypes.WinDLL("tbs.dll")
+    except OSError:
+        return None
+
+    # TBS_CONTEXT_PARAMS2 (32 bytes, zeroed): version 2, requestRaw + includeTpm20.
+    # requestRaw stops TBS from rewriting the command for TPM 1.2 compatibility;
+    # includeTpm20 asks for a TPM 2.0 context explicitly.
+    params = ctypes.create_string_buffer(32)
+    ctypes.c_uint32.from_buffer(params, 0).value = 2  # TBS_CONTEXT_VERSION_TWO
+    ctypes.c_uint32.from_buffer(params, 4).value = 1 | 4  # requestRaw | includeTpm20
+
+    tbs.Tbsi_Context_Create.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+    tbs.Tbsi_Context_Create.restype = ctypes.c_uint32
+    tbs.Tbsip_Context_Close.argtypes = [ctypes.c_size_t]
+    tbs.Tbsip_Context_Close.restype = ctypes.c_uint32
+
+    context = ctypes.c_size_t(0)
+    if tbs.Tbsi_Context_Create(ctypes.cast(params, ctypes.c_void_p),
+                               ctypes.byref(context)) != 0:
+        return None
+
+    try:
+        # TPM2_PCR_Read, no sessions:
+        #   header: tag TPM_ST_NO_SESSIONS (0x8001), commandSize, cc 0x0000017E
+        #   body:   TPML_PCR_SELECTION { count=1 (UINT32), hash=TPM_ALG_SHA256
+        #                                (0x000B), sizeofSelect=3,
+        #                                pcrSelect=0xFF 0x00 0x00 }
+        command = struct.pack(">HIIIH4B", 0x8001, 20, 0x0000017E,
+                              1, 0x000B, 3, 0xFF, 0x00, 0x00)
+
+        tbs.Tbsip_Submit_Command.argtypes = [
+            ctypes.c_size_t,            # TBS_HCONTEXT
+            ctypes.c_uint32,            # locality (0 = default)
+            ctypes.c_uint32,            # priority (100 = normal)
+            ctypes.c_void_p,            # command buffer
+            ctypes.c_uint32,            # command length
+            ctypes.c_void_p,            # response buffer
+            ctypes.POINTER(ctypes.c_uint32),  # response length, in/out
+        ]
+        tbs.Tbsip_Submit_Command.restype = ctypes.c_uint32
+
+        cmd_buf = ctypes.create_string_buffer(command)
+        resp_len = ctypes.c_uint32(1024)
+        resp_buf = ctypes.create_string_buffer(1024)
+        rc = tbs.Tbsip_Submit_Command(
+            context, 0, 100,
+            ctypes.cast(cmd_buf, ctypes.c_void_p), len(command),
+            ctypes.cast(resp_buf, ctypes.c_void_p), ctypes.byref(resp_len),
+        )
+        if rc != 0:
+            return None
+
+        # Parse the response (big-endian throughout):
+        #   TPM_ST(2) size(4) responseCode(4)              -> offset 10
+        #   pcrUpdateCounter(4)                            -> offset 14
+        #   TPML_PCR_SELECTION: count(4) hash(2) sizeofSelect(1) select[..]
+        #   TPML_DIGEST: count(4), then per digest size(2) + bytes
+        raw = resp_buf.raw[: resp_len.value]
+        try:
+            _, _, resp_code = struct.unpack_from(">HII", raw, 0)
+            if resp_code != 0:
+                return None
+            offset = 10 + 4  # header + pcrUpdateCounter
+            sel_count = struct.unpack_from(">I", raw, offset)[0]
+            offset += 4
+            if sel_count != 1:
+                return None
+            offset += 2  # hash algorithm (unused -- we selected SHA-256)
+            size_select = struct.unpack_from(">B", raw, offset)[0]
+            offset += 1 + size_select
+            digest_count = struct.unpack_from(">I", raw, offset)[0]
+            offset += 4
+            if digest_count != 8:
+                return None
+            pcrs = []
+            for _ in range(digest_count):
+                dsize = struct.unpack_from(">H", raw, offset)[0]
+                offset += 2
+                if dsize != 32:
+                    return None
+                pcrs.append(raw[offset:offset + dsize].hex())
+                offset += dsize
+            return pcrs
+        except (struct.error, IndexError):
+            return None
+    finally:
+        tbs.Tbsip_Context_Close(context)
+
+
+def _linux_read_pcrs():
+    """Read PCRs 0-7 on Linux from the kernel's TPM sysfs interface.
+
+    /sys/kernel/security/tpm0/pcrs lists both banks (sha1 then sha256);
+    entries are taken last-wins per PCR index, so the SHA-256 bank (listed
+    second) is the one that survives. Returns None when the file is absent
+    (no TPM, no kernel driver, restricted /sys mount) or incomplete.
+    """
+    path = "/sys/kernel/security/tpm0/pcrs"
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r") as f:
+            lines = f.readlines()
+    except OSError:
+        return None
+
+    values = {}
+    for line in lines:
+        if not line.startswith("PCR-"):
+            continue
+        num_str, _, hexval = line.partition(":")
+        try:
+            idx = int(num_str.replace("PCR-", "").strip())
+        except ValueError:
+            continue
+        values[idx] = hexval.replace(" ", "").strip().lower()
+
+    if not all(i in values for i in range(8)):
+        return None
+    return [values[i] for i in range(8)]
+
+
+def read_pcrs():
+    """Read TPM PCRs 0-7 (SHA-256 bank) on platforms that expose them.
+
+    Returns a list of 8 lowercase hex digests, or None when the platform
+    has no usable TPM (VM/CI without vTPM, macOS, restricted access). The
+    warning is deliberate: a security signal that silently vanishes is
+    worse than none -- see the TPM export bug in docs/CHANGELOG.md.
+    """
+    system = platform.system()
+    if system == "Windows":
+        pcrs = _windows_read_pcrs()
+    elif system == "Linux":
+        pcrs = _linux_read_pcrs()
+    else:
+        pcrs = None
+
+    if pcrs is None:
+        print("[attestation] WARNING: could not read TPM PCRs (no TPM, or "
+              "platform does not expose them) -- boot-integrity attestation "
+              "unavailable; continuing")
+    return pcrs
+
+
+def build_pcr_quote(device_id: str, nonce_b64: str, hardware_backed: bool):
+    """Build the measured-boot quote for this login: this machine's PCRs
+    0-7 plus the given nonce and a timestamp, signed with the enrolled
+    device key. Returns the envelope dict, or None when PCRs are
+    unreadable -- the caller proceeds without a quote and policy decides
+    what that means (require_boot_integrity in pdp/policies.json).
+    """
+    from common.tpm_quote import canonical_quote_payload
+
+    pcrs = read_pcrs()
+    if pcrs is None:
+        return None
+
+    timestamp = int(time.time())
+    payload = canonical_quote_payload(pcrs, nonce_b64, timestamp)
+    try:
+        signature_b64 = base64.b64encode(
+            sign_bytes(device_id, payload, hardware_backed)
+        ).decode("ascii")
+    except Exception as e:  # noqa: BLE001 - never let a quote failure block login
+        print(f"[attestation] WARNING: could not sign PCR quote ({e}) -- "
+              "boot-integrity attestation unavailable; continuing")
+        return None
+    return {"pcrs": pcrs, "nonce": nonce_b64,
+            "timestamp": timestamp, "signature": signature_b64}
 
 
 # ---------------------------------------------------------------------------

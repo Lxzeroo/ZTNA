@@ -1,5 +1,58 @@
 # Changelog / Bug Fix Log
 
+## Feature: measured-boot attestation and signed posture reports (device-trust pass)
+
+Closes the README's limitation #1 in two independent halves. Test count
+57 -> 73 (`TestBootIntegrity`, `TestSignedPosture`). Full
+Was/Now/Verify writeup: `docs/HARDENING.md` "Measured-boot attestation and
+signed posture pass". Design docs: `docs/DEVICE_ATTESTATION.md` Section 8.
+
+**Measured-boot attestation (`common/tpm_quote.py`).** The agent reads
+TPM PCRs 0-7 -- values firmware and the boot chain wrote before the agent
+process existed, unwritable from user mode -- through the Windows TBS API
+via `ctypes` (raw TPM2_PCR_Read, no TSS library, no new dependency) or
+Linux `/sys/kernel/security/tpm0/pcrs`. The values are signed with the
+existing enrolled device key and checked at every login against the
+reference captured at enrollment: `boot_integrity` claim of
+`verified | mismatch | unavailable | invalid_signature`, enforced by the
+per-resource `require_boot_integrity` policy flag as an independent deny
+point (a failed boot check denies regardless of the reported posture
+score). Degrades loudly without a TPM; reference capture is part of
+enrollment (re-enroll = re-baseline after authorized firmware/OS
+changes); `manage_devices --list` shows reference age in a BOOT REF
+column.
+
+**Signed posture reports (`common/signed_posture.py`).** The runtime
+report (score + checks) is signed with the enrolled device key and bound
+to the IdP's single-use challenge nonce -- forged reports fail signature
+verification, replayed old reports fail the nonce check -- surfacing as
+the `posture_verified` claim, enforced by `require_signed_posture`.
+`--simulate-compromised` still works because the compromised report is
+still validly signed; it tests policy, not signature validity.
+
+**Honest scope (not hidden):** PCRs are read by the agent and signed with
+the device key -- NOT a TPM2_Quote signed inside the TPM with an AK
+certificate chain (a fully compromised kernel could still feed the agent
+chosen values), and the enrollment-time reference is trust-on-first-use
+(device approval is the compensating control). The posture report's
+CONTENT remains self-measured; external attestation (EDR/MDM federation)
+is the remaining true fix, explicitly out of scope for this pass.
+
+**Verified by:** `TestBootIntegrity` and `TestSignedPosture` (16 tests,
+all four services for real, fabricated PCR values so CI stays
+hardware-independent); real-hardware PCR read verified on this machine's
+TPM 2.0 (Windows 11, non-elevated) -- `read_pcrs()` returns 8 real
+SHA-256 digests, and the full `--demo` login flow reports
+`boot_integrity=verified`.
+
+**Two bugs caught during implementation, kept deliberately** (same
+spirit as the TPM export bug below): the first TBS attempt called
+`Tbsi_Context_Close`, which `tbs.dll` does not export -- the close
+function is `Tbsip_Context_Close` (note the `p`); and the first
+TPM2_PCR_Read command packed `TPML_PCR_SELECTION.count` as a UINT16,
+which `struct` rejected outright. Both surfaced on real hardware, not in
+the sandbox.
+
 ## Production-readiness pass -- see docs/PRODUCTION_READINESS.md
 
 Ten gaps addressed, in three groups. Test count 28 -> 52.

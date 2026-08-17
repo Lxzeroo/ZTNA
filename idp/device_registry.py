@@ -286,6 +286,49 @@ def verify_and_consume(device_id: str, signature_b64: str) -> bool:
     return True
 
 
+def check_challenge(device_id: str, nonce_b64: str) -> bool:
+    """Non-consuming twin of verify_and_consume(): is `nonce_b64` the
+    outstanding challenge for this device, right now?
+
+    Used by the signed-posture and PCR-quote verification paths, which must
+    run BEFORE verify_and_consume pops the challenge (one challenge, three
+    consumers -- attestation, posture report, boot quote -- so the
+    consuming check runs last). Reusing the single-use challenge this way
+    is what makes a replayed old report or quote fail: after its login,
+    the nonce is gone, and `no_outstanding_challenge` is indistinguishable
+    from a replay -- which is the point.
+
+    Returns False for every failure mode, logging which one.
+    """
+    with _lock:
+        challenge = _CHALLENGES.get(device_id)
+
+    if challenge is None:
+        obs.info("idp", "challenge_check_failed", device_id=device_id,
+                 reason="no_outstanding_challenge")
+        return False
+
+    nonce, expires_at = challenge
+    if time.time() > expires_at:
+        obs.info("idp", "challenge_check_failed", device_id=device_id,
+                 reason="challenge_expired")
+        return False
+
+    try:
+        presented = base64.b64decode(nonce_b64)
+    except (ValueError, TypeError):
+        obs.info("idp", "challenge_check_failed", device_id=device_id,
+                 reason="nonce_not_base64")
+        return False
+
+    if presented != nonce:
+        obs.info("idp", "challenge_check_failed", device_id=device_id,
+                 reason="nonce_mismatch")
+        return False
+
+    return True
+
+
 def reset_for_tests() -> None:
     """Clear registry and challenges. Test-only."""
     with _lock:

@@ -25,7 +25,8 @@ from common import token_store
 
 def issue_token(username: str, role: str, device_id: str, device_trust_score: int,
                  attested: bool = False, hardware_backed: bool = False, cnf_jkt: str = None,
-                 auth_time: int = None, amr: list = None) -> dict:
+                 auth_time: int = None, amr: list = None,
+                 boot_integrity: str = "unavailable", posture_verified: bool = False) -> dict:
     """Mint a short-lived access token.
 
     Four claims added in the production-readiness revision:
@@ -51,6 +52,21 @@ def issue_token(username: str, role: str, device_id: str, device_trust_score: in
                 Lets a resource's policy set `require_hardware_attestation`
                 to demand the stronger guarantee instead of treating every
                 attested login the same way.
+
+    Two claims added in the device-trust revision (see
+    docs/HARDENING.md's measured-boot pass section):
+
+    `boot_integrity` The IdP's verdict on this login's signed PCR quote
+                versus the reference captured at enrollment
+                (common/tpm_quote.py): verified | mismatch | unavailable |
+                invalid_signature. "unavailable" is the feature-absent
+                default (no quote sent, or no reference on file), so old
+                agents keep working.
+
+    `posture_verified` Whether this login's posture score came from a
+                signature-valid, nonce-fresh signed report
+                (common/signed_posture.py) rather than the plain
+                self-reported field. False is the feature-absent default.
     """
     now = int(time.time())
     jti = uuid.uuid4().hex
@@ -62,6 +78,8 @@ def issue_token(username: str, role: str, device_id: str, device_trust_score: in
         "device_trust_score": device_trust_score,
         "attested": bool(attested),
         "hardware_backed": bool(hardware_backed),
+        "boot_integrity": boot_integrity,
+        "posture_verified": bool(posture_verified),
         "iat": now,
         "auth_time": int(auth_time if auth_time is not None else now),
         "amr": amr or ["pwd", "otp"],
