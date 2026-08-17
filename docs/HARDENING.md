@@ -247,17 +247,89 @@ explicitly out of scope for this pass.
 end-to-end simulated-compromise case (validly signed, denied on
 `insufficient_device_trust`).
 
+## Multi-instance / HA pass (state-sharing revision)
+
+Closes README limitation #3. Multi-*host* deployment was already
+supported; what was missing was several instances of the same component
+sharing state. Two items, same format:
+
+### 13. Request-path state was single-instance
+
+**Was:** the revocation list and issued-token index were flat JSON files
+per host, the login rate limiter and enrollment challenges were in-memory
+per process -- N instances meant N divergent views of "is this token
+revoked", "is this account locked out", "was this challenge consumed".
+An attacker rotating across IdP instances got N times the allowed login
+attempts.
+
+**Now:** `common/storage.py` gains `SqliteBackend` (stdlib `sqlite3`, WAL
+mode, busy_timeout, per-thread connections) as a third backend behind the
+existing `StorageBackend` interface, plus two atomicity primitives the
+shared state needs (`atomic_update` -- read-modify-write in a BEGIN
+IMMEDIATE transaction -- and `pop` -- atomic get-and-delete). Revocation
+and the issued-token index now always go through the backend (namespaces
+`revocations` / `issued_tokens`), with a one-time import of the old flat
+files so an upgrade cannot silently un-revoke tokens. The rate limiter
+(namespace `rate_limits`) and enrollment challenges (namespace
+`challenges`) move into the shared store when the backend is sqlite; the
+file/memory backends keep the historical in-memory paths deliberately
+(the zero-write default avoids a disk write per failed login, which the
+module docstring names as a DoS amplification vector). The
+timing-leak ordering in `idp/idp_server.py` -- lockout check BEFORE
+credentials -- is preserved: the check is one store read either way.
+
+**Honest scope:** multi-instance requires `ZTNA_STATE_BACKEND=sqlite`;
+SQLite is a single write point, not a distributed store, and its WAL mode
+is not safe over NFS/SMB (deploy/README.md says what a real Redis/Postgres
+backend would change -- tracked as GAP-07).
+
+**Verify:** `tests/test_ztna.py::TestMultiInstance` --
+`test_lockout_on_idp_a_is_enforced_by_idp_b`,
+`test_revocation_via_cli_enforced_by_other_gateway`,
+`test_challenge_issued_by_idp_a_attested_against_idp_b`.
+
+### 14. Audit log assumed a single writer
+
+**Was:** the hash-chained audit trail was one append-only file; two
+instances interleaving read-modify-write of the chain head would corrupt
+the chain for everyone.
+
+**Now:** with `ZTNA_AUDIT_SEGMENTED=1`, each process appends to its own
+segment (`logs/segments/<instance-id>.jsonl`), each segment a valid chain
+from the genesis hash with exactly one writer. `common/audit_merge.py`
+sorts every segment's events by `(timestamp, instance_id, line index)` --
+a deterministic, idempotent total order -- and rewrites one canonical
+chain, atomically, at `logs/access_log.jsonl`.
+`python -m tools.verify_audit_log --segments` verifies each segment
+before any merge (a tampered segment must fail loudly, not get re-linked
+with fresh hashes), and `--merge` rebuilds + verifies the canonical
+chain. Preflight warns when the sqlite backend is selected without
+segmentation.
+
+**Honest scope:** the consistency model is EVENTUAL -- the canonical file
+lags the segments until a merge runs (cron/systemd timer;
+merge-then-backup, see deploy/README.md). The token-binding proof replay
+cache remains per-process (the last in-memory request-path state).
+
+**Verify:** `tests/test_ztna.py::TestMultiInstance::test_segment_merge_yields_one_valid_chain`
+(valid chain, byte-identical re-merge, per-segment integrity), plus the
+CLI smoke in deploy/README.md.
+
 ## Explicitly NOT addressed in this pass (named, not silently skipped)
 
 - **TOFU device enrollment** (`idp/device_registry.py`): first enrollment
   for a `device_id` is still accepted unconditionally. Gating this behind
   an admin-approval step remains future work (see
   `docs/DEVICE_ATTESTATION.md` Section 7).
-- **Full high availability / multi-instance deployment**: see
-  `deploy/README.md`'s HA section for exactly what would need to change
-  (revocation store, audit-log writer, IdP in-memory state) and why it
-  wasn't done here without real multi-host infrastructure to verify
-  failover against.
+- **Full high availability / multi-instance deployment**: the
+  multi-instance state sharing named here as unaddressed is now
+  implemented (items 13-14 above). What remains open: the token-binding
+  proof replay cache is still per-process, the SQLite backend is a single
+  write point rather than a distributed store, and no failover test
+  against real multi-host infrastructure has been run -- the multi-host
+  lab guide (`docs/MULTI_HOST_LAB.md`) documents the network-level
+  setup, but the HA pass was verified with multiple instances on one
+  host (`TestMultiInstance`).
 - **TCP-level (non-HTTP) resource brokering**: PyZTNA still only proxies
   HTTP backends. Brokering SSH/RDP/database protocols the way a full
   commercial ZTNA product does would need a TCP-level (e.g. SNI-routed or
@@ -287,7 +359,7 @@ end-to-end simulated-compromise case (validly signed, denied on
 
 The original suite was 19 tests (`docs/TEST_RESULTS.md`). The hardening
 revision raised it to 39 (`docs/TEST_RESULTS_HARDENED.md`), the
-production-readiness pass to 57, and this device-trust pass adds
-`TestBootIntegrity` and `TestSignedPosture` for a total of 73 -- see
+production-readiness pass to 57, the device-trust pass to 73, and the
+multi-instance/HA pass adds `TestMultiInstance` for a total of 78 -- see
 `tests/test_ztna.py` for the current full list and
 `docs/TEST_RESULTS_CURRENT.md` for the most recent captured run.

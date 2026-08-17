@@ -49,6 +49,11 @@ Usage
     python -m tools.backup_audit_log --list
     python -m tools.backup_audit_log --verify logs/backups/access_log-20260804-221500.jsonl
     python -m tools.backup_audit_log --restore logs/backups/access_log-20260804-221500.jsonl
+
+In HA mode (ZTNA_AUDIT_SEGMENTED=1) run
+`python -m tools.verify_audit_log --merge` FIRST so the canonical chain at
+logs/access_log.jsonl is current, then back up that file as usual -- this
+tool backs up the canonical chain, not the per-instance segments.
 """
 import argparse
 import hashlib

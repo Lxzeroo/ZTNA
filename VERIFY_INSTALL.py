@@ -54,6 +54,14 @@ CHECKS = [
     ("pdp/policy_engine.py", "require_signed_posture", "PDP enforces signed-posture policy"),
     ("common/jwt_utils.py", "boot_integrity", "Tokens carry the boot_integrity claim"),
     ("common/jwt_utils.py", "posture_verified", "Tokens carry the posture_verified claim"),
+    # --- multi-instance / HA pass (docs/HARDENING.md items 13-14) ---
+    ("common/storage.py", "class SqliteBackend", "SQLite shared-state backend present"),
+    ("common/storage.py", "atomic_update", "Atomic read-modify-write primitive present"),
+    ("common/config.py", "AUDIT_SEGMENTED", "Segmented audit log configurable"),
+    ("common/audit_log.py", "instance_id()", "Per-instance audit segment identity"),
+    ("common/revocation.py", "legacy_revocation_imported", "Revocation legacy-file import wired"),
+    ("common/token_store.py", "NAMESPACE", "Issued-token index on the state backend"),
+    ("pdp/policies.json", "require_boot_integrity", "Boot-integrity policy flag shipped"),
 ]
 
 REQUIRED_FILES = [
@@ -71,6 +79,8 @@ REQUIRED_FILES = [
     "LICENSE", ".github/workflows/ci.yml",
     # device-trust pass
     "common/tpm_quote.py", "common/signed_posture.py",
+    # multi-instance / HA pass
+    "common/audit_merge.py",
 ]
 
 # Markers that must be ABSENT -- these indicate a stale pre-hardening file.
@@ -114,7 +124,7 @@ def main():
         sys.exit(1)
 
     print(f"OK -- all {total} checks passed. This is a complete, correctly-wired v2.1.1 tree.")
-    print("\nNext: python -m unittest tests.test_ztna -v      (expect 73 tests, OK)")
+    print("\nNext: python -m unittest tests.test_ztna -v      (expect 78 tests, OK)")
     sys.exit(0)
 
 

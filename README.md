@@ -32,9 +32,10 @@ Built to accompany a report on implementing ZTNA on a Windows network, following
 | Externalized, hot-reloadable policy | ABAC rules live in a data file, not hardcoded | `pdp/policies.json` |
 | Pluggable auth backend | Local directory today; LDAP backend implemented but **not** exercised against a real directory server | `idp/auth_backends.py` |
 | Multi-host deployment | Every host/port configurable via env vars; bind vs. dial addresses separated; per-host cert/key provisioning; negative-control network probe tooling | `tools/provision_certs.py`, `tools/network_probe.py`, `docs/MULTI_HOST_LAB.md` |
+| Multi-instance / HA | Shared SQLite (WAL) state backend for revocation, rate-limit lockouts, challenges and the device registry across instances; per-instance segmented audit log merged into one canonical hash chain | `common/storage.py::SqliteBackend`, `common/audit_merge.py`; `TestMultiInstance`; `deploy/README.md` |
 | Ops hygiene | `/health` + `/ready` endpoints, graceful shutdown/drain, config preflight validation before binding a port, structured JSON logs with request-id correlation, audit-log backup/restore with a manifest | `common/preflight.py`, `common/obs.py`, `tools/backup_audit_log.py` |
 | Repo hygiene / CI | MIT license; GitHub Actions running the suite on Windows + Linux across Python 3.10/3.12, dependency CVE scanning, and a guard against committing key material again (motivated by a real past leak, now inert since the CA was regenerated) | `.github/workflows/ci.yml`, `tools/check_no_secrets.py` |
-| Automated proof | **73** integration tests exercising all four services end-to-end over real HTTPS | `tests/test_ztna.py`; `docs/TEST_RESULTS_CURRENT.md` |
+| Automated proof | **78** integration tests exercising all services end-to-end over real HTTPS (including two-IdP/two-Gateway multi-instance runs) | `tests/test_ztna.py`; `docs/TEST_RESULTS_CURRENT.md` |
 
 ## Known limitations — current, code-verified state
 
@@ -42,7 +43,7 @@ The repo names these explicitly rather than burying them (see `docs/HARDENING.md
 
 1. **The *content* of the posture report is still self-measured by the agent.** What changed this pass: boot-chain integrity is now *independently* verified — TPM PCRs (written before the agent exists) are signed by the enrolled device key and checked against the enrollment-captured reference at every login (`boot_integrity` claim, `require_boot_integrity` policy flag) — and the runtime posture report is signed and replay-protected, so only its *authenticity and freshness* are verifiable, not its contents. A fully compromised endpoint can still sign a report describing whatever fiction it likes; the remaining true fix is external attestation via EDR/MDM federation (Option 3 in the design prompt — explicitly out of scope for this pass, noted as future work).
 2. **Device enrollment is trust-on-first-use** — the first enrollment for a given `device_id` is accepted unconditionally (approval only gates *subsequent* access, not the initial claim of that ID).
-3. **No high-availability / multi-instance story yet.** Running across *separate machines* is supported and documented (`docs/MULTI_HOST_LAB.md`) — what's missing is running *several instances of the same component*: the revocation store, audit-log writer, and IdP's in-memory rate-limit/enrollment state all assume a single instance. `deploy/README.md` documents exactly what would need to change.
+3. **Multi-instance now works, with two documented caveats.** `ZTNA_STATE_BACKEND=sqlite` (stdlib SQLite, WAL mode) shares the revocation list, issued-token index, rate-limit lockouts, device registry, and enrollment challenges across any number of IdP/Gateway instances pointed at the same database. The audit log runs in per-instance segments (`ZTNA_AUDIT_SEGMENTED=1`) merged into one canonical hash chain by `python -m tools.verify_audit_log --merge` — the consistency model is **eventual, not linearizable** (the canonical file lags the segments until a merge runs), stated rather than hidden. Two things remain single-instance: the token-binding proof replay cache (`common/token_binding.py`, per-process), and the SQLite file itself is a single write point (fine at classroom scale — `deploy/README.md` says what a real distributed store would change). Load-balancer wiring and health-check guidance: `deploy/README.md`.
 4. **LDAP auth backend is structurally complete but untested** against a real directory server — don't cite it as a verified result without exercising it against one.
 5. **HTTP-only backend proxying** — no TCP-level (SSH/RDP/DB) resource brokering, which a full commercial ZTNA product would also cover.
 
@@ -64,7 +65,7 @@ resources/  Two protected backends (docs-app: low sensitivity,
 agent/      Client agent: device posture check (Windows/macOS/Linux) +
             device attestation + login + resource access, incl. --watch
 tests/      Integration test suite (spins up all 4 services for real,
-            73 tests)
+            78 tests, incl. a two-IdP/two-Gateway multi-instance fixture)
 dashboard/  Generates a self-contained HTML audit dashboard
 tools/      Admin CLIs: revoke_token.py, verify_audit_log.py,
             provision_certs.py, network_probe.py, manage_devices.py,

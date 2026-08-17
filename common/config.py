@@ -156,6 +156,12 @@ POLICIES_FILE = os.path.join(PROJECT_ROOT, "pdp", "policies.json")
 STATE_BACKEND = os.environ.get("ZTNA_STATE_BACKEND", "file")
 STATE_DIR = os.environ.get("ZTNA_STATE_DIR", os.path.join(LOG_DIR, "state"))
 
+# Where the sqlite backend lives when ZTNA_STATE_BACKEND=sqlite (HA pass).
+# Keep it on a LOCAL disk: SQLite WAL mode relies on filesystem locking
+# that network filesystems (NFS/SMB) do not provide reliably -- see
+# common/storage.py and deploy/README.md's HA section.
+SQLITE_PATH = os.environ.get("ZTNA_SQLITE_PATH", os.path.join(STATE_DIR, "ztna_state.db"))
+
 DEVICE_REGISTRY_PATH = os.path.join(STATE_DIR, "devices.json")
 
 # --- Device enrollment approval (production-readiness revision) ---
@@ -223,6 +229,18 @@ CERT_EXPIRY_WARN_DAYS = int(os.environ.get("ZTNA_CERT_EXPIRY_WARN_DAYS", "21"))
 # so a real deployment can ship them to a SIEM without scraping prose.
 JSON_LOGS = os.environ.get("ZTNA_JSON_LOGS", "0") not in ("0", "false", "False")
 LOG_LEVEL = os.environ.get("ZTNA_LOG_LEVEL", "INFO").upper()
+
+# --- Multi-instance audit log (HA pass) ---
+# Off by default: the single logs/access_log.jsonl hash chain is the
+# historical single-writer behavior. When on, each service process appends
+# to its own per-instance segment file under AUDIT_SEGMENT_DIR and a merge
+# step (common/audit_merge.py, or `python -m tools.verify_audit_log --merge`)
+# produces the one canonical chain. Concurrent writers to the single shared
+# file would interleave read-modify-write of the chain head and corrupt it,
+# which is exactly what segmentation exists to prevent -- see
+# docs/HARDENING.md item 14 and deploy/README.md's HA section.
+AUDIT_SEGMENTED = os.environ.get("ZTNA_AUDIT_SEGMENTED", "0") not in ("0", "false", "False")
+AUDIT_SEGMENT_DIR = os.environ.get("ZTNA_AUDIT_SEGMENT_DIR", os.path.join(LOG_DIR, "segments"))
 # Header used to carry a correlation id across IdP -> Gateway -> resource.
 CORRELATION_HEADER = "X-Request-Id"
 

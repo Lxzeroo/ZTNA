@@ -26,13 +26,22 @@ own, and a rushed version would be worse than an honest gap. Grouped by
 the report's Fix Priority order:
 
 ### Phase 1 -- storage & scale (Fix Priority #3, #7 in report: GAP-03, GAP-07)
+
+Partially addressed by the HA pass (2026-08-17): a shared backend now
+exists in the form of `common/storage.py::SqliteBackend` (stdlib
+sqlite3, WAL) -- revocation, the issued-token index, rate-limit
+lockouts, enrollment challenges and the device registry all share it
+under `ZTNA_STATE_BACKEND=sqlite`, with `atomic_update`/`pop` documenting
+the concurrency contract a Redis/Postgres backend must honor.
+
 - **GAP-03**: Move users/roles/devices/sessions off `common/storage.py`'s
-  file/memory backends onto PostgreSQL.
+  file/memory backends onto PostgreSQL. Still future -- sqlite is a
+  single write point, not a distributed store.
 - **GAP-07**: Implement the `redis` backend that `common/storage.py`
-  already scaffolds (`StorageBackend` interface exists, `redis` is
-  documented as "shaped for but not implemented" -- see that file). This
-  is the natural place to start since the interface contract is already
-  defined; GAP-03 and GAP-07 should probably be one migration, not two.
+  documents as "shaped for but not implemented". Still future -- the
+  interface contract and the two atomic primitives are now proven against
+  a real shared backend, so a Redis implementation would be mechanical.
+  GAP-03 and GAP-07 should probably be one migration, not two.
 
 ### Phase 2 -- visibility (Fix Priority #4 area: GAP-04, GAP-05, GAP-06)
 - **GAP-04**: Web admin portal (users, devices, policies, resources,

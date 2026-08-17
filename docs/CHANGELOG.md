@@ -1,5 +1,71 @@
 # Changelog / Bug Fix Log
 
+## Feature: multi-instance / HA pass
+
+Closes README limitation #3 in three moves. Test count 73 -> 78
+(`TestMultiInstance`). Full Was/Now/Verify writeup:
+`docs/HARDENING.md` "Multi-instance / HA pass". Wiring guide:
+`deploy/README.md` "High availability (implemented -- wiring)".
+
+**Shared SQLite state backend (`common/storage.py::SqliteBackend`).**
+stdlib `sqlite3` (no new dependency), WAL mode, busy_timeout, one
+connection per thread, JSON values in a single `kv(namespace, key,
+value)` table -- behind the SAME `StorageBackend` interface, so the
+device registry and PCR references became multi-writer automatically.
+Two atomicity primitives beyond the interface: `atomic_update`
+(read-modify-write inside BEGIN IMMEDIATE -- the mutator applies on
+first insert too, so a counter's first increment counts) and `pop`
+(atomic get-and-delete, the single-use-challenge primitive).
+`ZTNA_STATE_BACKEND=sqlite` selects it; `file` stays the default.
+
+**Revocation + issued-token index on the backend.** `common/revocation.py`
+and `common/token_store.py` now store through namespaces (`revocations`,
+`issued_tokens`); public APIs unchanged. One-time upgrade migration: the
+old `logs/revoked_tokens.json` / `logs/issued_tokens.json` are imported
+into the backend on first use and removed -- without that step an
+upgrade would silently un-revoke every token (the exact class of silent
+security degradation the TPM export bug taught us to refuse).
+
+**Rate limiter + enrollment challenges shared under sqlite.** The login
+lockout state (namespace `rate_limits`) and the 30s challenge nonces
+(namespace `challenges`) move into the shared store when the backend is
+sqlite; the file/memory backends keep the historical in-memory paths on
+purpose (the rate limiter's docstring names the disk-write-per-failed-
+login DoS amplification this avoids). A lockout triggered on IdP
+instance A is now enforced by instance B; a challenge issued by A is
+consumable by B. The lockout-check-before-credentials timing-leak
+ordering in `idp/idp_server.py` is unchanged -- one store read either
+way.
+
+**Segmented audit log + merge/sequencer.** `ZTNA_AUDIT_SEGMENTED=1`
+makes each process append to its own segment file
+(`logs/segments/<instance-id>.jsonl`, one writer per segment, each
+segment its own valid chain). `common/audit_merge.py` sorts all events
+by `(timestamp, instance_id, line index)` -- deterministic and
+idempotent -- and atomically rebuilds the one canonical chain at
+`logs/access_log.jsonl`. `python -m tools.verify_audit_log --segments`
+verifies each segment before any merge (a tampered segment fails loudly
+rather than being re-linked with fresh hashes), `--merge` rebuilds and
+verifies. Preflight warns when sqlite is on without segmentation (that
+combination would corrupt one shared chain file).
+
+**Honest scope (not hidden):** the audit consistency model is EVENTUAL
+(the canonical file lags until a merge runs -- cron/`--merge` then
+backup). The token-binding proof replay cache remains per-process (the
+last in-memory request-path state). SQLite is a single write point, not
+a distributed store, and WAL is not safe over NFS/SMB. Verified with
+multiple instances on one host (`TestMultiInstance`); no multi-host
+failover test has been run -- `docs/MULTI_HOST_LAB.md` covers the
+network-level setup.
+
+**One bug found while implementing, kept deliberately:** the first
+`merge_segments` recomputed each line's hash while the event still
+carried its segment-local `hash` field, so the digest covered the old
+hash and every merged line failed verification. Dropping the
+segment-local hash before re-linking (mirroring `log_event`'s
+construction) fixed it -- the test
+`test_segment_merge_yields_one_valid_chain` pins it down.
+
 ## Feature: measured-boot attestation and signed posture reports (device-trust pass)
 
 Closes the README's limitation #1 in two independent halves. Test count

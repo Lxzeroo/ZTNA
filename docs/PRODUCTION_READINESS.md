@@ -246,8 +246,11 @@ Named rather than quietly skipped, in the tradition of `docs/HARDENING.md`:
   fail-open/fail-closed question become real.
 - **No JWKS / `kid`.** JWT rotation is a hard cutover with no overlap window.
   The highest-value next improvement to key management.
-- **Replay cache and rate limiter are still per-process.** The interface
-  exists; the shared backend does not.
+- **The token-binding replay cache is still per-process.** The rate limiter
+  and enrollment challenges are now shared under `ZTNA_STATE_BACKEND=sqlite`
+  (HA pass -- see `docs/HARDENING.md` items 13-14); the proof-nonce cache
+  in `common/token_binding.py` is the last in-memory request-path state,
+  and the interface exists to move it the same way.
 - **No metrics endpoint.** Logs are structured, but there is no
   Prometheus-style scrape target.
 - **PyJWT pinned to 2.3.0** (October 2021). Not exploitable here —

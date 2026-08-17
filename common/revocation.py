@@ -7,74 +7,124 @@ the damage of a compromised session -- documented as a known limitation
 revocation store so a specific token, or every currently-live token for a
 specific user, can be killed immediately rather than waiting out the TTL.
 
-File-based (JSON) rather than in-memory because the Gateway and the
+Persistent rather than in-memory because the Gateway and the
 `tools/revoke_token.py` CLI run as SEPARATE processes -- an in-memory set
 in the Gateway process would never see a revocation issued from a CLI
-invocation. This mirrors how the audit log already works
-(common/audit_log.py) and keeps the "no external services required"
-philosophy of the project intact (no Redis needed for the classroom
-scale this is built for -- see docs/HARDENING.md "known remaining gaps"
-for the HA/multi-instance follow-up this implies).
+invocation.
+
+HA pass (see docs/HARDENING.md item 13): this module used to keep its own
+flat JSON file (logs/revoked_tokens.json). It now stores through
+common/storage.py's backend under the "revocations" namespace, so
+`ZTNA_STATE_BACKEND=sqlite` shares the revocation list across every IdP /
+Gateway / CLI process pointed at the same database. The default `file`
+backend keeps the historical single-host behavior. On first use after an
+upgrade, the old flat file is imported into the backend once and removed
+-- without that step an upgrade would silently un-revoke every token,
+which is exactly the silent security degradation this project refuses to
+ship (see docs/CHANGELOG.md's TPM export bug for the lesson).
 """
-import json
 import os
 import threading
 import time
 
-from common.config import REVOCATION_LIST_PATH, LOG_DIR
+from common.config import REVOCATION_LIST_PATH
+from common import obs
+from common.storage import get_backend
 
 _lock = threading.Lock()
 
+NAMESPACE = "revocations"
 
-def _load() -> dict:
-    if not os.path.exists(REVOCATION_LIST_PATH):
-        return {}
+# Legacy flat file (pre-HA-pass storage). Imported into the backend once
+# and removed; see _ensure_migrated below.
+_LEGACY_PATH = REVOCATION_LIST_PATH
+
+_migrated = False
+
+
+def _ensure_migrated() -> None:
+    """One-time import of the pre-HA-pass flat revocation file.
+
+    The backend namespace wins if it already has data (a shared sqlite
+    database may have been populated by another instance that already
+    imported this host's legacy file). Two instances racing this import
+    write identical data and one of the two os.remove calls fails
+    harmlessly -- acceptable, and logged.
+    """
+    global _migrated
+    if _migrated:
+        return
+    _migrated = True
+
+    if not os.path.exists(_LEGACY_PATH):
+        return
+
+    backend = get_backend()
+    if backend.all(NAMESPACE):
+        # Someone else already imported (or real revocations exist).
+        # Leave the legacy file alone -- deleting it here could race the
+        # instance that is still mid-import.
+        return
+
+    import json
     try:
-        with open(REVOCATION_LIST_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (json.JSONDecodeError, OSError):
-        return {}
+        with open(_LEGACY_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (json.JSONDecodeError, OSError) as e:
+        obs.warning("storage", "legacy_revocation_unreadable", path=_LEGACY_PATH,
+                    detail=f"leaving in place: {e}")
+        return
+    if not isinstance(data, dict):
+        data = {}
 
-
-def _save(data: dict) -> None:
-    # Uses the shared atomic writer so the cloud-sync retry (OneDrive et al.
-    # briefly lock files, making os.replace fail with WinError 5) lives in
-    # one place -- see common/storage.py:atomic_write_json. Losing a write
-    # here means a revoked token stays usable, so it is worth retrying.
-    from common.storage import atomic_write_json
-    os.makedirs(LOG_DIR, exist_ok=True)
-    atomic_write_json(REVOCATION_LIST_PATH, data)
+    backend.replace_namespace(NAMESPACE, data)
+    try:
+        os.remove(_LEGACY_PATH)
+    except OSError:
+        pass  # another instance may have removed it first
+    obs.warning("storage", "legacy_revocation_imported", count=len(data),
+                detail="logs/revoked_tokens.json contents moved into the "
+                       "state backend; the legacy file was removed")
 
 
 def revoke(jti: str, exp: float = None, reason: str = "manual_revocation") -> None:
     """Mark a token id as revoked. `exp` (unix timestamp) lets cleanup()
     drop the entry once the token would have expired naturally anyway --
-    if not supplied, keeps it for LOGIN 24h as a safe default."""
+    if not supplied, keeps it for 24h as a safe default."""
+    _ensure_migrated()
     with _lock:
-        data = _load()
-        data[jti] = {
+        get_backend().set(NAMESPACE, jti, {
             "revoked_at": time.time(),
             "expires_at": exp if exp is not None else time.time() + 86400,
             "reason": reason,
-        }
-        _save(data)
+        })
 
 
 def is_revoked(jti: str) -> bool:
     if not jti:
         return False
+    _ensure_migrated()
     with _lock:
-        data = _load()
-    return jti in data
+        return get_backend().get(NAMESPACE, jti) is not None
 
 
 def cleanup_expired() -> int:
     """Drop revocation entries whose underlying token would have expired
-    anyway -- keeps the file from growing unbounded. Returns count removed."""
+    anyway -- keeps the store from growing unbounded. Returns count removed."""
+    _ensure_migrated()
     now = time.time()
     with _lock:
-        data = _load()
-        before = len(data)
-        data = {k: v for k, v in data.items() if v.get("expires_at", 0) > now}
-        _save(data)
-        return before - len(data)
+        backend = get_backend()
+        data = backend.all(NAMESPACE)
+        expired = [k for k, v in data.items() if v.get("expires_at", 0) <= now]
+        for k in expired:
+            backend.delete(NAMESPACE, k)
+        return len(expired)
+
+
+def reset_for_tests() -> None:
+    """Test-only: clear the namespace. Mirrors device_registry.reset_for_tests."""
+    global _migrated
+    with _lock:
+        get_backend().replace_namespace(NAMESPACE, {})
+    _migrated = True  # legacy import already fed this process; don't re-run it

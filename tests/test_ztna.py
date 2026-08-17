@@ -57,8 +57,12 @@ _log_handles = []   # kept alive so the OS handles outlive the subprocesses
 _gateway_client_cert = None  # (cert_path, key_path), built once services can generate it
 
 
-def _start(mod):
+def _start(mod, env_extra=None):
     """Launch a service subprocess.
+
+    `env_extra` (dict) merges additional environment variables over the
+    inherited environment -- used by TestMultiInstance to point extra
+    IdP/Gateway instances at their own ports, state directory and backend.
 
     stdout/stderr go to a temporary FILE, not a PIPE. This is not cosmetic.
     A pipe nobody reads has a finite buffer -- about 4 KB on Windows, 64 KB
@@ -77,11 +81,14 @@ def _start(mod):
     # handle and emitting a ResourceWarning.
     log_handle = open(path, "w", encoding="utf-8", errors="replace")
     _log_handles.append(log_handle)
+    env = os.environ.copy()
+    if env_extra:
+        env.update(env_extra)
     proc = subprocess.Popen(
         [sys.executable, "-u", "-m", mod],
         cwd=PROJECT_ROOT,
         stdout=log_handle, stderr=subprocess.STDOUT, text=True,
-        env=os.environ.copy(),
+        env=env,
     )
     proc._ztna_log_path = path
     return proc
@@ -180,6 +187,14 @@ def setUpModule():
             with open(p, "w", encoding="utf-8") as f:
                 f.write("{}" if fname == "revoked_tokens.json" else "[]")
 
+    # HA pass: revocation and the issued-token index now live in the state
+    # backend, so their namespaces must be reset too -- truncating the
+    # legacy files alone would let a stale non-empty legacy file re-import
+    # old state on the first call (common/revocation.py::_ensure_migrated).
+    from common import revocation, token_store
+    revocation.reset_for_tests()
+    token_store.reset_for_tests()
+
     # Build (or reuse) the CA + the Gateway's mTLS client cert directly in
     # THIS process so the test suite can talk to docs-app/finance-app the
     # same way the Gateway does, for readiness checks and the mTLS
@@ -189,8 +204,9 @@ def setUpModule():
     # issue_cert returns (key_path, cert_path); readiness helper wants (cert_path, key_path)
 
     # Check BEFORE starting anything -- a stale service on one of these ports
-    # would otherwise silently serve some of our requests.
-    _assert_ports_free([9000, 9200, 9101, 9102])
+    # would otherwise silently serve some of our requests. 9010/9011/9210/9211
+    # are the TestMultiInstance ports (HA pass).
+    _assert_ports_free([9000, 9200, 9101, 9102, 9010, 9011, 9210, 9211])
 
     # Ctrl+C during a long run must not orphan the services; without this the
     # next run inherits four zombies holding the ports.
@@ -1497,6 +1513,217 @@ class TestSignedPosture(unittest.TestCase):
             self.assertTrue(allow, reason)
         finally:
             pe._policy_cache = original
+
+
+class TestMultiInstance(unittest.TestCase):
+    """HA pass (docs/HARDENING.md items 13-14): two IdP instances and two
+    Gateway instances over ONE shared SQLite state database, with
+    per-instance segmented audit logs. Proves that the state which used to
+    be single-instance-only -- rate-limit lockouts, revocation, enrollment
+    challenges -- is now shared, and that the segment merge produces one
+    valid, idempotent canonical chain."""
+
+    MI_IDP_A_URL = f"{_SCHEME}://127.0.0.1:9010"
+    MI_IDP_B_URL = f"{_SCHEME}://127.0.0.1:9011"
+    MI_GW_A_URL = f"{_SCHEME}://127.0.0.1:9210"
+    MI_GW_B_URL = f"{_SCHEME}://127.0.0.1:9211"
+
+    @classmethod
+    def setUpClass(cls):
+        import shutil
+        cls.tmpdir = tempfile.mkdtemp(prefix="ztna-mi-")
+        cls.state_dir = os.path.join(cls.tmpdir, "state")
+        cls.seg_dir = os.path.join(cls.tmpdir, "segments")
+
+        base_env = {
+            "ZTNA_STATE_BACKEND": "sqlite",
+            "ZTNA_STATE_DIR": cls.state_dir,
+            "ZTNA_AUDIT_SEGMENTED": "1",
+            "ZTNA_AUDIT_SEGMENT_DIR": cls.seg_dir,
+            # No admin in this fixture: devices auto-approve (the approval
+            # flow itself is exercised by the module-level services).
+            "ZTNA_REQUIRE_DEVICE_APPROVAL": "0",
+            # Longer than the module-level 3s so the CLI-revocation test has
+            # room for a subprocess round-trip.
+            "ZTNA_TOKEN_TTL_SECONDS": "30",
+        }
+        cls._mi_procs = []
+        try:
+            cls._mi_procs.append(_start("idp.idp_server",
+                                        env_extra={**base_env, "ZTNA_IDP_PORT": "9010"}))
+            cls._mi_procs.append(_start("idp.idp_server",
+                                        env_extra={**base_env, "ZTNA_IDP_PORT": "9011"}))
+            cls._mi_procs.append(_start("gateway.gateway_server",
+                                        env_extra={**base_env, "ZTNA_GATEWAY_PORT": "9210"}))
+            cls._mi_procs.append(_start("gateway.gateway_server",
+                                        env_extra={**base_env, "ZTNA_GATEWAY_PORT": "9211"}))
+        except Exception:
+            cls._teardown_procs()
+            shutil.rmtree(cls.tmpdir, ignore_errors=True)
+            raise
+
+        ready = (
+            _wait_ready_idp_gateway(f"{cls.MI_IDP_A_URL}/health")
+            and _wait_ready_idp_gateway(f"{cls.MI_IDP_B_URL}/health")
+            and _wait_ready_idp_gateway(f"{cls.MI_GW_A_URL}/health")
+            and _wait_ready_idp_gateway(f"{cls.MI_GW_B_URL}/health")
+        )
+        if not ready:
+            _dump_service_logs()
+            cls._teardown_procs()
+            shutil.rmtree(cls.tmpdir, ignore_errors=True)
+            raise RuntimeError("multi-instance services failed to start within the timeout")
+
+    @classmethod
+    def tearDownClass(cls):
+        import shutil
+        cls._teardown_procs()
+        shutil.rmtree(cls.tmpdir, ignore_errors=True)
+
+    @classmethod
+    def _teardown_procs(cls):
+        for p in getattr(cls, "_mi_procs", []):
+            if p.poll() is not None:
+                continue
+            try:
+                p.terminate()
+                p.wait(timeout=10)
+            except Exception:  # noqa: BLE001 - best-effort cleanup
+                try:
+                    p.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+        cls._mi_procs = []
+
+    @staticmethod
+    def _mi_login(base_url, username, password, score, otp=None, **extra):
+        code = otp if otp is not None else current_totp(USERS[username]["totp_secret"])
+        body = {
+            "username": username, "password": password, "otp": code,
+            "device_trust_score": score,
+        }
+        body.update(extra)
+        return requests.post(f"{base_url}/login", json=body, verify=CA_CERT_PATH, timeout=5)
+
+    @staticmethod
+    def _mi_access(base_url, resource, token):
+        headers = {"Authorization": f"Bearer {token}"}
+        return requests.get(f"{base_url}/access/{resource}", headers=headers,
+                            verify=CA_CERT_PATH, timeout=5)
+
+    def test_lockout_on_idp_a_is_enforced_by_idp_b(self):
+        """A lockout triggered against instance A must be enforced by
+        instance B -- the failure counter lives in the shared store, not in
+        either process's memory."""
+        username = f"mi-lockout-{id(self)}"
+        for _ in range(5):
+            r = self._mi_login(self.MI_IDP_A_URL, username, "Wrong#Pass", 90,
+                               otp="000000")
+            self.assertEqual(r.status_code, 401)
+        r = self._mi_login(self.MI_IDP_B_URL, username, "Wrong#Pass", 90,
+                           otp="000000")
+        self.assertEqual(r.status_code, 429)
+        self.assertEqual(r.json()["error"], "account_locked")
+        self.assertIn("retry_after_seconds", r.json())
+
+    def test_revocation_via_cli_enforced_by_other_gateway(self):
+        r = self._mi_login(self.MI_IDP_A_URL, "alice", "Intern#2026", 90)
+        token = r.json()["access_token"]
+        jti = r.json()["claims"]["jti"]
+        self.assertEqual(self._mi_access(self.MI_GW_A_URL, "docs-app", token).status_code, 200)
+
+        # Revoke through the admin CLI as a SEPARATE process pointed at the
+        # same sqlite database: the CLI must see what the IdP wrote, and
+        # Gateway B (yet another process) must see what the CLI wrote. A
+        # subprocess rather than an in-process call keeps this test's own
+        # file-backend view of the world out of the picture entirely.
+        env = {**os.environ, "ZTNA_STATE_BACKEND": "sqlite",
+               "ZTNA_STATE_DIR": self.state_dir}
+        result = subprocess.run(
+            [sys.executable, "-m", "tools.revoke_token", "--jti", jti],
+            cwd=PROJECT_ROOT, env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        r = self._mi_access(self.MI_GW_B_URL, "docs-app", token)
+        self.assertEqual(r.status_code, 401)
+        self.assertEqual(r.json()["error"], "token_revoked")
+
+    def test_segment_merge_yields_one_valid_chain(self):
+        from common import audit_merge
+        from common.audit_log import verify_events_chain, read_events_from_path
+
+        # Drive traffic through BOTH pairs so every instance's segment has
+        # events of its own to contribute.
+        r = self._mi_login(self.MI_IDP_A_URL, "alice", "Intern#2026", 90)
+        self.assertEqual(
+            self._mi_access(self.MI_GW_A_URL, "docs-app", r.json()["access_token"]).status_code, 200)
+        r = self._mi_login(self.MI_IDP_B_URL, "alice", "Intern#2026", 90)
+        self.assertEqual(
+            self._mi_access(self.MI_GW_B_URL, "docs-app", r.json()["access_token"]).status_code, 200)
+
+        # Let in-flight appends land before merging.
+        time.sleep(0.5)
+
+        out = os.path.join(self.tmpdir, "merged.jsonl")
+        first = audit_merge.merge_segments(segment_dir=self.seg_dir, output=out)
+        self.assertGreater(first["count"], 0)
+        ok, details = verify_events_chain(read_events_from_path(out))
+        self.assertTrue(ok, details)
+        with open(out, "rb") as f:
+            first_bytes = f.read()
+
+        # Idempotent: a second merge over the same segments is byte-identical.
+        audit_merge.merge_segments(segment_dir=self.seg_dir, output=out)
+        with open(out, "rb") as f:
+            self.assertEqual(f.read(), first_bytes)
+
+        # Every segment's own chain is intact before any merge.
+        report = audit_merge.verify_segments(segment_dir=self.seg_dir)
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(first["count"], report["count"])
+
+    def test_challenge_issued_by_idp_a_attested_against_idp_b(self):
+        """A challenge handed out by instance A must be consumable by
+        instance B -- challenges live in the shared store under sqlite.
+        On the file/memory backends this flow would fail with
+        no_outstanding_challenge, which is exactly the contrast this test
+        pins down."""
+        import base64 as _b64
+        from cryptography.hazmat.primitives.asymmetric import rsa, padding
+        from cryptography.hazmat.primitives import hashes, serialization
+
+        device_id = f"mi-challenge-{id(self)}"
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        pub_pem = key.public_key().public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        ).decode("ascii")
+
+        r = requests.post(f"{self.MI_IDP_A_URL}/enroll", json={
+            "device_id": device_id, "public_key_pem": pub_pem,
+            "hardware_backed": False,
+        }, verify=CA_CERT_PATH, timeout=5)
+        self.assertEqual(r.status_code, 200)  # auto-approved in this fixture
+
+        chal = requests.post(f"{self.MI_IDP_A_URL}/challenge",
+                             json={"device_id": device_id},
+                             verify=CA_CERT_PATH, timeout=5)
+        self.assertEqual(chal.status_code, 200)
+        nonce_b64 = chal.json()["nonce"]
+        sig_b64 = _b64.b64encode(key.sign(
+            _b64.b64decode(nonce_b64), padding.PKCS1v15(), hashes.SHA256())).decode("ascii")
+
+        r = self._mi_login(self.MI_IDP_B_URL, "bob", "Manager#2026", 95,
+                           device_id=device_id, attestation_signature=sig_b64)
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.json()["claims"]["attested"])
+
+    def test_ready_reports_sqlite_state_store_on_both_idps(self):
+        for url in (self.MI_IDP_A_URL, self.MI_IDP_B_URL):
+            r = requests.get(f"{url}/ready", verify=CA_CERT_PATH, timeout=5)
+            self.assertEqual(r.status_code, 200)
+            store = r.json()["checks"]["state_store"]
+            self.assertTrue(store.startswith("sqlite"), store)
 
 
 if __name__ == "__main__":

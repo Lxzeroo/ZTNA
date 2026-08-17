@@ -31,36 +31,100 @@ check, or PDP call -- they sit in front of it. If you skip the reverse
 proxy, the system still works (as in `docs/WINDOWS_SETUP.md`'s single-host
 walkthrough); you just lose the edge-level protections above.
 
-## High availability (documented, not implemented)
+## High availability (implemented -- wiring)
 
-The Gateway is close to horizontally scalable as-is: JWT verification is
-stateless (RS256 public key, no shared secret to synchronize) and the PDP
-is a pure function over `pdp/policies.json`. Two things currently prevent
-just running N Gateway instances behind the nginx `upstream` block above
-without further changes:
+The Gateway is horizontally scalable as-is: JWT verification is stateless
+(RS256 public key) and the PDP is a pure function over
+`pdp/policies.json`. The HA pass (see `docs/HARDENING.md` items 13-14)
+made the remaining state shareable too. Verified by
+`tests/test_ztna.py::TestMultiInstance` -- two IdP instances and two
+Gateway instances over one shared database.
 
-1. **The revocation store** (`common/revocation.py`) is a local JSON file.
-   Multiple Gateway instances on different hosts would each have their own
-   view of what's revoked unless they share a filesystem (e.g., an NFS
-   mount) or the store is swapped for something like Redis. Swapping the
-   storage backend is a small, contained change (the module's public
-   interface -- `revoke()` / `is_revoked()` -- wouldn't need to change),
-   but hasn't been done in this revision; noted here rather than silently
-   assumed away.
-2. **The audit log's hash chain** (`common/audit_log.py`) assumes a single
-   writer appending to one file in order -- concurrent writers on separate
-   hosts would need either a shared append-only store or a per-instance
-   chain that gets merged/reconciled, neither of which is implemented
-   here.
+### What changed
 
-The IdP is harder to scale out as-is: `idp/device_registry.py` (device
-enrollment/challenges) and `common/rate_limiter.py` (login lockout state)
-are both in-memory per-process. Multiple IdP instances would each have a
-different view of "is this device enrolled" / "is this account locked
-out." Moving both to a shared store (Redis, or a small database) is the
-natural next step if IdP HA is required -- scoped out of this revision
-along with the revocation-store change above, for the same reason: doing
-it without a real multi-host environment to test failover against would
-produce unverified code, and this project's whole ethos (see
-`docs/DEVICE_ATTESTATION.md` Section 4) is not shipping unverified claims
-as if they were tested results.
+| State | Where | How it shares |
+|---|---|---|
+| Revocation list | `common/revocation.py` | backend namespace `revocations` |
+| Issued-token index | `common/token_store.py` | backend namespace `issued_tokens` |
+| Login lockouts | `common/rate_limiter.py` | backend namespace `rate_limits` (sqlite only) |
+| Device registry + enrollment challenges | `idp/device_registry.py` | namespaces `devices` / `challenges` (challenges sqlite only) |
+| Audit trail | `common/audit_log.py` | per-instance segments + `common/audit_merge.py` |
+
+### Required environment on every instance
+
+```
+ZTNA_STATE_BACKEND=sqlite
+ZTNA_STATE_DIR=<same path on all hosts>     # one local disk, NOT NFS/SMB --
+                                            # WAL relies on filesystem locking
+ZTNA_AUDIT_SEGMENTED=1
+ZTNA_AUDIT_SEGMENT_DIR=<per-host path>      # each instance writes its OWN segment
+ZTNA_INSTANCE_ID=<optional, stable name>    # defaults to hostname-pid-random
+```
+
+The `sqlite` backend is stdlib (no new dependency), WAL-mode, with a
+busy_timeout so concurrent writers from other processes wait instead of
+failing. `file` remains the default -- single-host behavior is unchanged,
+and the pre-hardening rate limiter/challenge in-memory paths are kept for
+it deliberately (a disk write per failed login would be DoS amplification
+on the classroom demo). One-time upgrade note: on first use after this
+pass, the old `logs/revoked_tokens.json` and `logs/issued_tokens.json`
+are imported into the backend and removed, so revocations survive the
+upgrade (see `docs/CHANGELOG.md`).
+
+### The audit merge step
+
+With segmentation on, the canonical chain at `logs/access_log.jsonl` is
+rebuilt from the segments -- run this on a schedule (cron / systemd
+timer):
+
+```
+python -m tools.verify_audit_log --segments   # each segment's chain intact
+python -m tools.verify_audit_log --merge      # rebuild + verify canonical chain
+python -m tools.backup_audit_log --backup     # back up the CANONICAL chain
+```
+
+The consistency model is **eventual, not linearizable**: events land in
+segments immediately, but the canonical file lags them until a merge
+runs. The merge sort key `(timestamp, instance_id, line index)` is
+deterministic, so re-running the merge is byte-identical and safe to do
+on a schedule.
+
+### Load balancing and health checks
+
+Every service already exposes the two endpoints a load balancer needs:
+
+- `/health` -- liveness. Restart the instance if this fails.
+- `/ready` -- readiness. Returns 503 while the instance is draining
+  (graceful shutdown drops readiness BEFORE the listener closes), and
+  includes a `state_store` check that reports the sqlite backend's health.
+  An LB must treat 503 as "route to another upstream", never as "restart".
+
+nginx (passive checks; traffic shifts off an instance after 3 failures
+in 10s -- see `nginx.conf`'s upstream blocks). For Kubernetes, a typical
+pair of probes:
+
+```yaml
+readinessProbe:
+  httpGet: { path: /ready, port: 9200 }
+  periodSeconds: 5
+  failureThreshold: 3
+livenessProbe:
+  httpGet: { path: /health, port: 9200 }
+  periodSeconds: 10
+```
+
+### Honest scope (not hidden)
+
+- The audit chain is eventually consistent until a merge runs.
+- The token-binding proof replay cache (`common/token_binding.py`) is
+  still per-process: a proof could be replayed once per Gateway instance.
+  The interface exists to move it; it is the last in-memory request-path
+  state.
+- SQLite is a single write point, not a distributed store -- fine at
+  classroom scale; a real deployment would swap the backend (the
+  `StorageBackend` interface was shaped for exactly that, and
+  `SqliteBackend.atomic_update`/`pop` document the concurrency contract a
+  Redis/Postgres backend must honor -- see GAP-07 in
+  `docs/BUG_GAP_ROADMAP.md`).
+- SQLite WAL over NFS/SMB is NOT supported (filesystem locking is
+  unreliable); keep `ZTNA_STATE_DIR` on a local disk.

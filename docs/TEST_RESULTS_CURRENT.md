@@ -1,4 +1,4 @@
-# Captured Test Run -- Current (post device-trust pass)
+# Captured Test Run -- Current (post multi-instance/HA pass)
 
 Command: `python -m unittest tests.test_ztna -v`
 Environment: Python 3.14.3 (venv), all 4 services started as real subprocesses on loopback.
@@ -12,12 +12,12 @@ bug/gap report was comparing a stale written-down count against a live run
 and, understandably, calling the mismatch a bug).
 
 ```
-Ran 73 tests in 150.721s
+Ran 78 tests in 147.922s
 
 OK
 ```
 
-73/73 passing, 0 failed. This run has certificate verification turned on
+78/78 passing, 0 failed. This run has certificate verification turned on
 for every test HTTP call (`verify=CA_CERT_PATH` instead of
 `verify=False` -- see BUG-02 in the bug/gap report), so the
 `InsecureRequestWarning` that used to appear in test output is gone too.
@@ -33,6 +33,14 @@ sysfs) is verified separately on real hardware: `read_pcrs()` returns 8
 real SHA-256 digests on this machine's TPM 2.0, and the full `--demo`
 agent flow reports `boot_integrity=verified, posture_verified=True` and
 reaches finance-app (see the changelog entry).
+
+73 -> 78 is the multi-instance/HA pass (`docs/HARDENING.md`
+"Multi-instance / HA pass"): `TestMultiInstance`, 5 tests, which spins
+up a SECOND IdP pair and Gateway pair (ports 9010/9011/9210/9211) over
+one shared SQLite database with per-instance segmented audit logs, and
+proves cross-instance lockout enforcement, CLI revocation visibility
+across gateways, challenge sharing between IdPs, and a valid,
+byte-idempotent segment merge.
 
 One assertion is deliberately host-agnostic:
 `test_login_token_carries_hardware_backed_claim` checks that
