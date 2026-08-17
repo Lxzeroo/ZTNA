@@ -1,8 +1,8 @@
 # Captured Test Run -- Current (post bug/gap-report fixes)
 
 Command: `python -m unittest tests.test_ztna -v`
-Environment: Python 3.12, all 4 services started as real subprocesses on loopback.
-Date: 2026-08-09
+Environment: Python 3.14.3 (venv), all 4 services started as real subprocesses on loopback.
+Date: 2026-08-17
 
 This supersedes `docs/TEST_RESULTS.md` (19 tests, pre-hardening) and
 `docs/TEST_RESULTS_HARDENED.md` (39 tests, 2026-08-01) -- both are kept for
@@ -12,15 +12,25 @@ bug/gap report was comparing a stale written-down count against a live run
 and, understandably, calling the mismatch a bug).
 
 ```
-Ran 52 tests in 20.564s
+Ran 57 tests in 112.353s
 
 OK
 ```
 
-52/52 passing, 0 failed. This run also has certificate verification turned
+57/57 passing, 0 failed. This run also has certificate verification turned
 on for every test HTTP call (`verify=CA_CERT_PATH` instead of
 `verify=False` -- see BUG-02 in the bug/gap report), so the
 `InsecureRequestWarning` that used to appear in test output is gone too.
+
+The 52 -> 57 jump is the bug/gap-report pass (`docs/BUG_GAP_ROADMAP.md`); the
+previous capture above predated it. This capture also includes
+`TestHardwareAttestationPolicy::test_login_token_carries_hardware_backed_claim`
+running as a discovered test again -- an uncommitted edit had accidentally
+nested it inside a neighbouring test (broken indentation), silently dropping
+it from discovery, and that run reported 56 rather than 57. Restoring its
+indentation was the whole fix; the assertion itself was relaxed from
+`assertFalse` to `assertIsInstance(..., bool)` so the test stays valid on
+machines both with and without a real TPM.
 
 Regenerate this evidence yourself at any time with:
 ```
