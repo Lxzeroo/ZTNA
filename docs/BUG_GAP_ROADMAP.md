@@ -25,25 +25,58 @@ These aren't small diffs; each is a multi-day-to-multi-week effort on its
 own, and a rushed version would be worse than an honest gap. Grouped by
 the report's Fix Priority order:
 
-### Phase 1 -- storage & scale (Fix Priority #3, #7 in report: GAP-03, GAP-07)
-- **GAP-03**: Move users/roles/devices/sessions off `common/storage.py`'s
-  file/memory backends onto PostgreSQL.
-- **GAP-07**: Implement the `redis` backend that `common/storage.py`
-  already scaffolds (`StorageBackend` interface exists, `redis` is
-  documented as "shaped for but not implemented" -- see that file). This
-  is the natural place to start since the interface contract is already
-  defined; GAP-03 and GAP-07 should probably be one migration, not two.
+### Phase 1 -- storage & scale (Fix Priority #3, #7 in report: GAP-03, GAP-07) -- DONE
 
-### Phase 2 -- visibility (Fix Priority #4 area: GAP-04, GAP-05, GAP-06)
-- **GAP-04**: Web admin portal (users, devices, policies, resources,
-  sessions, revocation, audit). Currently CLI-only (`tools/manage_devices.py`,
-  `tools/revoke_token.py`, etc.) -- those tools' logic is the right
-  starting point for the portal's backend actions.
-- **GAP-05**: Live monitoring dashboard beyond the current static
-  `dashboard/generate_dashboard.py` snapshot -- needs a running metrics
-  endpoint, not just a regenerate-on-demand HTML file.
-- **GAP-06**: Alerting on top of GAP-05's live metrics (repeated failures,
-  trust-score drops, policy violations).
+Both items closed across the HA pass and the redis-backend pass
+(2026-08-17). The shared store is now a deployment choice: `file`
+(default), `sqlite` (WAL, single host), or `redis` (a real network
+service) -- all behind `common/storage.py`'s `StorageBackend` interface,
+with `atomic_update`/`pop` documenting the concurrency contract.
+
+- **GAP-03** -- CLOSED BY RE-SCOPE, not by Postgres. The premise no
+  longer matches the code: devices/sessions/revocation already share the
+  state backend, and users/roles were never in `common/storage.py` at
+  all (an import-time dict in `idp/users_db.py`; the real directory path
+  is LDAP = GAP-14). A Postgres-specific backend would add a dependency
+  and a running server without adding a capability sqlite/redis don't
+  provide at this scale. If a real deployment outgrows redis, the
+  interface contract is the migration path -- recorded here rather than
+  shipped as a fake diff.
+- **GAP-07** -- DONE. `RedisBackend` (see `docs/HARDENING.md` item 15):
+  zero-dependency RESP2 client, `atomic_update` via WATCH/MULTI/EXEC,
+  `pop` via a fixed Lua script, deliberate fail-closed behavior
+  (`RedisUnavailable` -> 500 deny / `/ready` 503). Verified by
+  `TestRedisBackend` against a real redis 7 (CI `redis-tests` job,
+  `docker-compose.redis-test.yml`).
+
+### Phase 2 -- visibility (Fix Priority #4 area: GAP-04, GAP-05, GAP-06) -- DONE
+
+Closed by the admin-portal/metrics/alerts pass (2026-08-17) -- see
+`docs/HARDENING.md` items 16-18 and `docs/CHANGELOG.md`.
+
+- **GAP-04** -- DONE. `admin/admin_server.py` (default
+  `https://127.0.0.1:9103`): browser UI + JSON API over the CLI tools'
+  logic (device approve/revoke with live-token sweep, session revoke by
+  jti/username, policy view/reload, audit tail, alert clearing), with
+  password+TOTP admin auth, server-side sessions, and admin actions in
+  the hash-chained audit log. `TestAdminPortal` covers it end to end.
+- **GAP-05** -- DONE. `common/metrics.py` derives windowed counts from
+  the audit log + gauges from the shared state backend (zero request-path
+  overhead); served as JSON (`/api/metrics`) and Prometheus text
+  (`/metrics`) -- closing the "no metrics endpoint" item in
+  `docs/PRODUCTION_READINESS.md`. Static `dashboard/generate_dashboard.py`
+  remains for offline snapshots.
+- **GAP-06** -- DONE. `common/alerts.py`: four threshold rules
+  (credential stuffing/lockouts, denial spikes, attestation/boot-
+  integrity denials, backend unreachable), cooldown dedup, graveyard on
+  clear, background evaluation in the admin service.
+
+GAP-15 (session management, Phase 4) is now PARTIALLY addressed ahead
+of its phase: the portal's session view + per-user revoke is the
+"log out everywhere" surface the roadmap predicted would land with
+GAP-04. What remains for GAP-15: session history (expired records are
+pruned from `token_store.py`), and the same surface for portal sessions
+themselves.
 
 ### Phase 3 -- protection surface (Fix Priority #6: GAP-09, GAP-10)
 - **GAP-09**: TCP brokering for non-HTTP services (SSH, RDP, DB
@@ -73,17 +106,18 @@ the report's Fix Priority order:
 - **GAP-14**: Validate `idp/auth_backends.py`'s `LDAPAuthBackend` against
   a real OpenLDAP/AD instance (TLS, bind, group-to-role mapping) -- code
   exists but is untested against a real directory.
-- **GAP-15**: Session-management interface (active-session list,
-  logout-all, per-device revocation, history) on top of `token_store.py`
-  and `device_registry.py`, which already hold the underlying data --
-  this one is mostly a thin API + admin-portal (GAP-04) UI layer, so it's
-  a good early item once GAP-04 exists rather than before it.
+- **GAP-15 (partially addressed ahead of phase)**: Session-management
+  interface (active-session list, logout-all, per-device revocation,
+  history) on top of `token_store.py` and `device_registry.py`, which
+  already hold the underlying data. The portal now provides the
+  active-session list, revoke-by-jti, revoke-by-username ("log out
+  everywhere") and per-device revocation with live-token sweep; the
+  remaining piece is session HISTORY (expired records are pruned from
+  `token_store.py` on write).
 
 ## Suggested order
 
-1. Phase 1 (storage) first -- almost everything else in Phase 2-4 either
-   assumes a real DB/shared state or gets much easier once one exists.
-2. Phase 2 (visibility), since GAP-04's admin portal is also where GAP-15
-   (session management) naturally lands.
-3. Phase 3 and Phase 4 in parallel -- they don't depend on each other,
-   just on Phase 1.
+1. ~~Phase 1 (storage) first~~ -- DONE (HA pass + redis-backend pass).
+2. ~~Phase 2 (visibility)~~ -- DONE (admin portal / metrics / alerts).
+3. Phase 3 (protection surface) next, and Phase 4 (risk & identity
+   depth) alongside it -- they don't depend on each other.

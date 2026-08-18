@@ -189,3 +189,10 @@ def describe_policy(resource_name: str) -> dict:
     thresholds enforced, not just describe them in prose."""
     with _lock:
         return dict(_policy_cache.get(resource_name, {}))
+
+
+def list_resources() -> list:
+    """All known resource names (merged cache keys) -- the admin portal's
+    policy inventory iterates this."""
+    with _lock:
+        return sorted(_policy_cache.keys())

@@ -228,11 +228,15 @@ is revoked".
 
 **Verify:** `TestStorageBackend`.
 
-**Scope:** the Redis backend is described and shaped for, not implemented.
-Every operation is a key/value get/set/delete precisely so it can be added
-without touching callers. Implementing it also forces an explicit
-fail-open/fail-closed decision when the shared store is unreachable — that
-decision should be made deliberately, not inherited.
+**Scope:** the Redis backend was described and shaped for, not implemented,
+when this was written — it has since landed (GAP-07, see
+`docs/HARDENING.md` item 15): a zero-dependency RESP2 client in
+`common/storage.py`, selected with `ZTNA_STATE_BACKEND=redis`. The
+fail-open/fail-closed decision called for below has now been made
+deliberately: the redis backend FAILS CLOSED — an unreachable store
+raises `RedisUnavailable`, surfacing as 500 (deny) on the request path
+and as an unhealthy `state_store` check in `/ready` (503), never as a
+silently-empty revocation list.
 
 ---
 
@@ -246,12 +250,23 @@ Named rather than quietly skipped, in the tradition of `docs/HARDENING.md`:
   fail-open/fail-closed question become real.
 - **No JWKS / `kid`.** JWT rotation is a hard cutover with no overlap window.
   The highest-value next improvement to key management.
-- **Replay cache and rate limiter are still per-process.** The interface
-  exists; the shared backend does not.
+- **The token-binding replay cache is still per-process.** The rate limiter
+  and enrollment challenges are now shared under `ZTNA_STATE_BACKEND=sqlite`
+  (HA pass -- see `docs/HARDENING.md` items 13-14); the proof-nonce cache
+  in `common/token_binding.py` is the last in-memory request-path state,
+  and the interface exists to move it the same way.
 - **No metrics endpoint.** Logs are structured, but there is no
-  Prometheus-style scrape target.
+  Prometheus-style scrape target. (Resolved in the Phase-2 pass:
+  `GET /metrics` on the admin service serves hand-rendered Prometheus
+  text -- audit-derived, eventual in HA mode until a merge runs. See
+  `docs/HARDENING.md` item 17.)
 - **PyJWT pinned to 2.3.0** (October 2021). Not exploitable here —
   `verify_token` passes `algorithms=["RS256"]` explicitly, the documented
   mitigation for CVE-2022-29217 — but the pin should be bumped.
 - **No admin UI, no self-service enrollment, no "log out everywhere".**
+  (Partially resolved in the Phase-2 pass: the admin portal provides the
+  UI, session revocation by jti and by user ("log out everywhere"), and
+  device management -- see `docs/HARDENING.md` item 16. Self-service
+  enrollment remains deliberately absent: enrollment approval is the
+  control, not a convenience feature.)
 - **TCP brokering** for SSH/RDP/databases remains out of scope.

@@ -5,55 +5,101 @@ revision -- see docs/HARDENING.md).
 Purely to support "revoke every session currently open for user X"
 (`tools/revoke_token.py --user bob`) without needing a full session
 database -- the IdP appends {jti, username, exp} on every successful
-login; the revoke CLI reads this file, finds every jti for that username
+login; the revoke CLI reads this store, finds every jti for that username
 that hasn't expired yet, and revokes each one via common/revocation.py.
 
 Entries are pruned of anything already expired whenever a new one is
-recorded, so this file stays small under normal operation.
+recorded, so this store stays small under normal operation.
+
+HA pass (see docs/HARDENING.md item 13): this module used to keep its own
+flat JSON file (logs/issued_tokens.json). It now stores through
+common/storage.py's backend under the "issued_tokens" namespace, so
+`ZTNA_STATE_BACKEND=sqlite` shares the index across IdP instances and the
+admin CLI. The default `file` backend keeps the historical single-host
+behavior. On first use after an upgrade, the old flat file is imported
+into the backend once and removed -- same rationale as
+common/revocation.py's migration, which see.
 """
 import json
 import os
 import threading
 import time
 
-from common.config import ISSUED_TOKENS_PATH, LOG_DIR
+from common.config import ISSUED_TOKENS_PATH
+from common import obs
+from common.storage import get_backend
 
 _lock = threading.Lock()
 
+NAMESPACE = "issued_tokens"
 
-def _load() -> list:
-    if not os.path.exists(ISSUED_TOKENS_PATH):
-        return []
+_LEGACY_PATH = ISSUED_TOKENS_PATH
+
+_migrated = False
+
+
+def _ensure_migrated() -> None:
+    """One-time import of the pre-HA-pass flat issued-token file (a JSON
+    LIST, unlike the backend's per-jti records). Same race-tolerant logic
+    as common/revocation.py's migration."""
+    global _migrated
+    if _migrated:
+        return
+    _migrated = True
+
+    if not os.path.exists(_LEGACY_PATH):
+        return
+
+    backend = get_backend()
+    if backend.all(NAMESPACE):
+        return
+
     try:
-        with open(ISSUED_TOKENS_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (json.JSONDecodeError, OSError):
-        return []
+        with open(_LEGACY_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (json.JSONDecodeError, OSError) as e:
+        obs.warning("storage", "legacy_token_store_unreadable", path=_LEGACY_PATH,
+                    detail=f"leaving in place: {e}")
+        return
+    if not isinstance(data, list):
+        data = []
 
-
-def _save(records: list) -> None:
-    # Shared atomic writer -- see common/storage.py:atomic_write_json for the
-    # Windows cloud-sync locking problem it works around.
-    from common.storage import atomic_write_json
-    os.makedirs(LOG_DIR, exist_ok=True)
-    atomic_write_json(ISSUED_TOKENS_PATH, records)
+    for record in data:
+        if isinstance(record, dict) and record.get("jti"):
+            backend.set(NAMESPACE, record["jti"], record)
+    try:
+        os.remove(_LEGACY_PATH)
+    except OSError:
+        pass
+    obs.warning("storage", "legacy_token_store_imported", count=len(data),
+                detail="logs/issued_tokens.json contents moved into the "
+                       "state backend; the legacy file was removed")
 
 
 def record_issued(jti: str, username: str, exp: float, device_id: str = None) -> None:
     now = time.time()
+    _ensure_migrated()
     with _lock:
-        records = _load()
-        records = [r for r in records if r.get("exp", 0) > now]  # prune expired
-        records.append({"jti": jti, "username": username, "exp": exp,
-                        "issued_at": now, "device_id": device_id})
-        _save(records)
+        backend = get_backend()
+        # Prune expired entries. Only keys that were expired in OUR snapshot
+        # are deleted, so a concurrent writer's fresh record can never be
+        # dropped by this pass.
+        for key, record in backend.all(NAMESPACE).items():
+            if record.get("exp", 0) <= now:
+                backend.delete(NAMESPACE, key)
+        backend.set(NAMESPACE, jti, {
+            "jti": jti, "username": username, "exp": exp,
+            "issued_at": now, "device_id": device_id,
+        })
 
 
 def active_jtis_for_user(username: str) -> list:
     now = time.time()
+    _ensure_migrated()
     with _lock:
-        records = _load()
-    return [r["jti"] for r in records if r.get("username") == username and r.get("exp", 0) > now]
+        records = get_backend().all(NAMESPACE)
+    return [r["jti"] for r in records.values()
+            if r.get("username") == username and r.get("exp", 0) > now]
 
 
 def active_jtis_for_device(device_id: str) -> list:
@@ -65,15 +111,25 @@ def active_jtis_for_device(device_id: str) -> list:
     not much of a revocation.
     """
     now = time.time()
+    _ensure_migrated()
     with _lock:
-        records = _load()
-    return [r["jti"] for r in records
+        records = get_backend().all(NAMESPACE)
+    return [r["jti"] for r in records.values()
             if r.get("device_id") == device_id and r.get("exp", 0) > now]
 
 
 def load_all() -> list:
     """All non-expired issued-token records."""
     now = time.time()
+    _ensure_migrated()
     with _lock:
-        records = _load()
-    return [r for r in records if r.get("exp", 0) > now]
+        records = get_backend().all(NAMESPACE)
+    return [r for r in records.values() if r.get("exp", 0) > now]
+
+
+def reset_for_tests() -> None:
+    """Test-only: clear the namespace. Mirrors device_registry.reset_for_tests."""
+    global _migrated
+    with _lock:
+        get_backend().replace_namespace(NAMESPACE, {})
+    _migrated = True

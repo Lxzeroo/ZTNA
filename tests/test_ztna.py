@@ -50,6 +50,7 @@ from idp.users_db import USERS
 _SCHEME = _tls_scheme()
 IDP_URL = f"{_SCHEME}://127.0.0.1:9000"
 GATEWAY_URL = f"{_SCHEME}://127.0.0.1:9200"
+ADMIN_URL = f"{_SCHEME}://127.0.0.1:9103"
 
 _procs = {}
 _service_logs = {}  # module name -> captured stdout/stderr file path
@@ -57,8 +58,12 @@ _log_handles = []   # kept alive so the OS handles outlive the subprocesses
 _gateway_client_cert = None  # (cert_path, key_path), built once services can generate it
 
 
-def _start(mod):
+def _start(mod, env_extra=None):
     """Launch a service subprocess.
+
+    `env_extra` (dict) merges additional environment variables over the
+    inherited environment -- used by TestMultiInstance to point extra
+    IdP/Gateway instances at their own ports, state directory and backend.
 
     stdout/stderr go to a temporary FILE, not a PIPE. This is not cosmetic.
     A pipe nobody reads has a finite buffer -- about 4 KB on Windows, 64 KB
@@ -77,11 +82,14 @@ def _start(mod):
     # handle and emitting a ResourceWarning.
     log_handle = open(path, "w", encoding="utf-8", errors="replace")
     _log_handles.append(log_handle)
+    env = os.environ.copy()
+    if env_extra:
+        env.update(env_extra)
     proc = subprocess.Popen(
         [sys.executable, "-u", "-m", mod],
         cwd=PROJECT_ROOT,
         stdout=log_handle, stderr=subprocess.STDOUT, text=True,
-        env=os.environ.copy(),
+        env=env,
     )
     proc._ztna_log_path = path
     return proc
@@ -180,6 +188,14 @@ def setUpModule():
             with open(p, "w", encoding="utf-8") as f:
                 f.write("{}" if fname == "revoked_tokens.json" else "[]")
 
+    # HA pass: revocation and the issued-token index now live in the state
+    # backend, so their namespaces must be reset too -- truncating the
+    # legacy files alone would let a stale non-empty legacy file re-import
+    # old state on the first call (common/revocation.py::_ensure_migrated).
+    from common import revocation, token_store
+    revocation.reset_for_tests()
+    token_store.reset_for_tests()
+
     # Build (or reuse) the CA + the Gateway's mTLS client cert directly in
     # THIS process so the test suite can talk to docs-app/finance-app the
     # same way the Gateway does, for readiness checks and the mTLS
@@ -189,8 +205,10 @@ def setUpModule():
     # issue_cert returns (key_path, cert_path); readiness helper wants (cert_path, key_path)
 
     # Check BEFORE starting anything -- a stale service on one of these ports
-    # would otherwise silently serve some of our requests.
-    _assert_ports_free([9000, 9200, 9101, 9102])
+    # would otherwise silently serve some of our requests. 9010/9011/9210/9211
+    # are the TestMultiInstance ports (HA pass); 9103 is the admin portal
+    # (Phase 2).
+    _assert_ports_free([9000, 9200, 9101, 9102, 9103, 9010, 9011, 9210, 9211])
 
     # Ctrl+C during a long run must not orphan the services; without this the
     # next run inherits four zombies holding the ports.
@@ -200,10 +218,12 @@ def setUpModule():
     _procs["gateway"] = _start("gateway.gateway_server")
     _procs["docs"] = _start("resources.docs_app")
     _procs["finance"] = _start("resources.finance_app")
+    _procs["admin"] = _start("admin.admin_server")
 
     ready = (
         _wait_ready_idp_gateway(f"{IDP_URL}/health")
         and _wait_ready_idp_gateway(f"{GATEWAY_URL}/health")
+        and _wait_ready_idp_gateway(f"{ADMIN_URL}/health")
         and _wait_ready_resource("127.0.0.1", 9101)
         and _wait_ready_resource("127.0.0.1", 9102)
     )
@@ -1497,6 +1517,531 @@ class TestSignedPosture(unittest.TestCase):
             self.assertTrue(allow, reason)
         finally:
             pe._policy_cache = original
+
+
+class TestMultiInstance(unittest.TestCase):
+    """HA pass (docs/HARDENING.md items 13-14): two IdP instances and two
+    Gateway instances over ONE shared SQLite state database, with
+    per-instance segmented audit logs. Proves that the state which used to
+    be single-instance-only -- rate-limit lockouts, revocation, enrollment
+    challenges -- is now shared, and that the segment merge produces one
+    valid, idempotent canonical chain."""
+
+    MI_IDP_A_URL = f"{_SCHEME}://127.0.0.1:9010"
+    MI_IDP_B_URL = f"{_SCHEME}://127.0.0.1:9011"
+    MI_GW_A_URL = f"{_SCHEME}://127.0.0.1:9210"
+    MI_GW_B_URL = f"{_SCHEME}://127.0.0.1:9211"
+
+    @classmethod
+    def setUpClass(cls):
+        import shutil
+        cls.tmpdir = tempfile.mkdtemp(prefix="ztna-mi-")
+        cls.state_dir = os.path.join(cls.tmpdir, "state")
+        cls.seg_dir = os.path.join(cls.tmpdir, "segments")
+
+        base_env = {
+            "ZTNA_STATE_BACKEND": "sqlite",
+            "ZTNA_STATE_DIR": cls.state_dir,
+            "ZTNA_AUDIT_SEGMENTED": "1",
+            "ZTNA_AUDIT_SEGMENT_DIR": cls.seg_dir,
+            # No admin in this fixture: devices auto-approve (the approval
+            # flow itself is exercised by the module-level services).
+            "ZTNA_REQUIRE_DEVICE_APPROVAL": "0",
+            # Longer than the module-level 3s so the CLI-revocation test has
+            # room for a subprocess round-trip.
+            "ZTNA_TOKEN_TTL_SECONDS": "30",
+        }
+        cls._mi_procs = []
+        try:
+            cls._mi_procs.append(_start("idp.idp_server",
+                                        env_extra={**base_env, "ZTNA_IDP_PORT": "9010"}))
+            cls._mi_procs.append(_start("idp.idp_server",
+                                        env_extra={**base_env, "ZTNA_IDP_PORT": "9011"}))
+            cls._mi_procs.append(_start("gateway.gateway_server",
+                                        env_extra={**base_env, "ZTNA_GATEWAY_PORT": "9210"}))
+            cls._mi_procs.append(_start("gateway.gateway_server",
+                                        env_extra={**base_env, "ZTNA_GATEWAY_PORT": "9211"}))
+        except Exception:
+            cls._teardown_procs()
+            shutil.rmtree(cls.tmpdir, ignore_errors=True)
+            raise
+
+        ready = (
+            _wait_ready_idp_gateway(f"{cls.MI_IDP_A_URL}/health")
+            and _wait_ready_idp_gateway(f"{cls.MI_IDP_B_URL}/health")
+            and _wait_ready_idp_gateway(f"{cls.MI_GW_A_URL}/health")
+            and _wait_ready_idp_gateway(f"{cls.MI_GW_B_URL}/health")
+        )
+        if not ready:
+            _dump_service_logs()
+            cls._teardown_procs()
+            shutil.rmtree(cls.tmpdir, ignore_errors=True)
+            raise RuntimeError("multi-instance services failed to start within the timeout")
+
+    @classmethod
+    def tearDownClass(cls):
+        import shutil
+        cls._teardown_procs()
+        shutil.rmtree(cls.tmpdir, ignore_errors=True)
+
+    @classmethod
+    def _teardown_procs(cls):
+        for p in getattr(cls, "_mi_procs", []):
+            if p.poll() is not None:
+                continue
+            try:
+                p.terminate()
+                p.wait(timeout=10)
+            except Exception:  # noqa: BLE001 - best-effort cleanup
+                try:
+                    p.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+        cls._mi_procs = []
+
+    @staticmethod
+    def _mi_login(base_url, username, password, score, otp=None, **extra):
+        code = otp if otp is not None else current_totp(USERS[username]["totp_secret"])
+        body = {
+            "username": username, "password": password, "otp": code,
+            "device_trust_score": score,
+        }
+        body.update(extra)
+        return requests.post(f"{base_url}/login", json=body, verify=CA_CERT_PATH, timeout=5)
+
+    @staticmethod
+    def _mi_access(base_url, resource, token):
+        headers = {"Authorization": f"Bearer {token}"}
+        return requests.get(f"{base_url}/access/{resource}", headers=headers,
+                            verify=CA_CERT_PATH, timeout=5)
+
+    def test_lockout_on_idp_a_is_enforced_by_idp_b(self):
+        """A lockout triggered against instance A must be enforced by
+        instance B -- the failure counter lives in the shared store, not in
+        either process's memory."""
+        username = f"mi-lockout-{id(self)}"
+        for _ in range(5):
+            r = self._mi_login(self.MI_IDP_A_URL, username, "Wrong#Pass", 90,
+                               otp="000000")
+            self.assertEqual(r.status_code, 401)
+        r = self._mi_login(self.MI_IDP_B_URL, username, "Wrong#Pass", 90,
+                           otp="000000")
+        self.assertEqual(r.status_code, 429)
+        self.assertEqual(r.json()["error"], "account_locked")
+        self.assertIn("retry_after_seconds", r.json())
+
+    def test_revocation_via_cli_enforced_by_other_gateway(self):
+        r = self._mi_login(self.MI_IDP_A_URL, "alice", "Intern#2026", 90)
+        token = r.json()["access_token"]
+        jti = r.json()["claims"]["jti"]
+        self.assertEqual(self._mi_access(self.MI_GW_A_URL, "docs-app", token).status_code, 200)
+
+        # Revoke through the admin CLI as a SEPARATE process pointed at the
+        # same sqlite database: the CLI must see what the IdP wrote, and
+        # Gateway B (yet another process) must see what the CLI wrote. A
+        # subprocess rather than an in-process call keeps this test's own
+        # file-backend view of the world out of the picture entirely.
+        env = {**os.environ, "ZTNA_STATE_BACKEND": "sqlite",
+               "ZTNA_STATE_DIR": self.state_dir}
+        result = subprocess.run(
+            [sys.executable, "-m", "tools.revoke_token", "--jti", jti],
+            cwd=PROJECT_ROOT, env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        r = self._mi_access(self.MI_GW_B_URL, "docs-app", token)
+        self.assertEqual(r.status_code, 401)
+        self.assertEqual(r.json()["error"], "token_revoked")
+
+    def test_segment_merge_yields_one_valid_chain(self):
+        from common import audit_merge
+        from common.audit_log import verify_events_chain, read_events_from_path
+
+        # Drive traffic through BOTH pairs so every instance's segment has
+        # events of its own to contribute.
+        r = self._mi_login(self.MI_IDP_A_URL, "alice", "Intern#2026", 90)
+        self.assertEqual(
+            self._mi_access(self.MI_GW_A_URL, "docs-app", r.json()["access_token"]).status_code, 200)
+        r = self._mi_login(self.MI_IDP_B_URL, "alice", "Intern#2026", 90)
+        self.assertEqual(
+            self._mi_access(self.MI_GW_B_URL, "docs-app", r.json()["access_token"]).status_code, 200)
+
+        # Let in-flight appends land before merging.
+        time.sleep(0.5)
+
+        out = os.path.join(self.tmpdir, "merged.jsonl")
+        first = audit_merge.merge_segments(segment_dir=self.seg_dir, output=out)
+        self.assertGreater(first["count"], 0)
+        ok, details = verify_events_chain(read_events_from_path(out))
+        self.assertTrue(ok, details)
+        with open(out, "rb") as f:
+            first_bytes = f.read()
+
+        # Idempotent: a second merge over the same segments is byte-identical.
+        audit_merge.merge_segments(segment_dir=self.seg_dir, output=out)
+        with open(out, "rb") as f:
+            self.assertEqual(f.read(), first_bytes)
+
+        # Every segment's own chain is intact before any merge.
+        report = audit_merge.verify_segments(segment_dir=self.seg_dir)
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(first["count"], report["count"])
+
+    def test_challenge_issued_by_idp_a_attested_against_idp_b(self):
+        """A challenge handed out by instance A must be consumable by
+        instance B -- challenges live in the shared store under sqlite.
+        On the file/memory backends this flow would fail with
+        no_outstanding_challenge, which is exactly the contrast this test
+        pins down."""
+        import base64 as _b64
+        from cryptography.hazmat.primitives.asymmetric import rsa, padding
+        from cryptography.hazmat.primitives import hashes, serialization
+
+        device_id = f"mi-challenge-{id(self)}"
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        pub_pem = key.public_key().public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        ).decode("ascii")
+
+        r = requests.post(f"{self.MI_IDP_A_URL}/enroll", json={
+            "device_id": device_id, "public_key_pem": pub_pem,
+            "hardware_backed": False,
+        }, verify=CA_CERT_PATH, timeout=5)
+        self.assertEqual(r.status_code, 200)  # auto-approved in this fixture
+
+        chal = requests.post(f"{self.MI_IDP_A_URL}/challenge",
+                             json={"device_id": device_id},
+                             verify=CA_CERT_PATH, timeout=5)
+        self.assertEqual(chal.status_code, 200)
+        nonce_b64 = chal.json()["nonce"]
+        sig_b64 = _b64.b64encode(key.sign(
+            _b64.b64decode(nonce_b64), padding.PKCS1v15(), hashes.SHA256())).decode("ascii")
+
+        r = self._mi_login(self.MI_IDP_B_URL, "bob", "Manager#2026", 95,
+                           device_id=device_id, attestation_signature=sig_b64)
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.json()["claims"]["attested"])
+
+    def test_ready_reports_sqlite_state_store_on_both_idps(self):
+        for url in (self.MI_IDP_A_URL, self.MI_IDP_B_URL):
+            r = requests.get(f"{url}/ready", verify=CA_CERT_PATH, timeout=5)
+            self.assertEqual(r.status_code, 200)
+            store = r.json()["checks"]["state_store"]
+            self.assertTrue(store.startswith("sqlite"), store)
+
+
+@unittest.skipUnless(os.environ.get("ZTNA_REDIS_URL"),
+                     "needs a live redis: docker run -p 6379:6379 redis:7-alpine "
+                     "(or docker compose -f docker-compose.redis-test.yml up -d) and "
+                     "ZTNA_REDIS_URL=redis://127.0.0.1:6379/0")
+class TestRedisBackend(unittest.TestCase):
+    """GAP-07: the RedisBackend's StorageBackend contract, its two
+    concurrency primitives (atomic_update / pop), and its fail-closed
+    behavior -- exercised against a REAL redis server, not a mock.
+
+    Pure unit tests: RedisBackend instances are constructed directly and
+    never installed via storage.set_backend, so the module-level services
+    (which run on the default file backend) and every other test are
+    untouched. Skipped wholesale when ZTNA_REDIS_URL is unset -- the CI
+    redis-tests job sets it; the regular matrix job shows skipped=8.
+    """
+
+    def _backend(self):
+        from common.storage import RedisBackend
+        backend = RedisBackend(os.environ["ZTNA_REDIS_URL"])
+        self.addCleanup(backend.close)
+        return backend
+
+    def test_get_set_delete_roundtrip(self):
+        backend = self._backend()
+        ns = f"rb-roundtrip-{id(self)}"
+        value = {"a": 1, "b": [2, 3], "unicode": "héllo"}
+        backend.set(ns, "k", value)
+        self.assertEqual(backend.get(ns, "k"), value)
+        self.assertIsNone(backend.get(ns, "missing"))
+        self.assertEqual(backend.get(ns, "missing", "fallback"), "fallback")
+        backend.delete(ns, "k")
+        self.assertIsNone(backend.get(ns, "k"))
+        backend.replace_namespace(ns, {})
+
+    def test_all_lists_namespace_keys_only(self):
+        backend = self._backend()
+        ns1, ns2 = f"rb-all-1-{id(self)}", f"rb-all-2-{id(self)}"
+        backend.set(ns1, "a", {"n": 1})
+        backend.set(ns1, "b", {"n": 2})
+        backend.set(ns2, "c", {"n": 3})
+        self.assertEqual(backend.all(ns1), {"a": {"n": 1}, "b": {"n": 2}})
+        self.assertEqual(backend.all(ns2), {"c": {"n": 3}})
+        backend.replace_namespace(ns1, {})
+        backend.replace_namespace(ns2, {})
+
+    def test_replace_namespace_replaces_old_keys(self):
+        backend = self._backend()
+        ns = f"rb-replace-{id(self)}"
+        backend.set(ns, "old1", 1)
+        backend.set(ns, "old2", 2)
+        backend.replace_namespace(ns, {"new": {"x": 1}})
+        self.assertEqual(backend.all(ns), {"new": {"x": 1}})
+        backend.replace_namespace(ns, {})
+
+    def test_atomic_update_increments_across_two_backends(self):
+        """Two backend objects = two sockets = two 'processes'. Interleaved
+        atomic_update calls must not lose updates -- WATCH contention is
+        exercised for real."""
+        backend_a = self._backend()
+        backend_b = self._backend()
+        ns, key = f"rb-au-{id(self)}", "counter"
+        total = 20
+        for i in range(total):
+            target = backend_a if i % 2 == 0 else backend_b
+            target.atomic_update(ns, key, lambda: 0, lambda n: n + 1)
+        self.assertEqual(backend_a.get(ns, key), total)
+        backend_a.replace_namespace(ns, {})
+
+    def test_atomic_update_mutator_applies_on_first_insert(self):
+        backend = self._backend()
+        ns, key = f"rb-first-{id(self)}", "failures"
+        first = backend.atomic_update(ns, key, lambda: [],
+                                      lambda entries: entries + ["t1"])
+        self.assertEqual(first, ["t1"], "first increment must count")
+        second = backend.atomic_update(ns, key, lambda: [],
+                                       lambda entries: entries + ["t2"])
+        self.assertEqual(second, ["t1", "t2"])
+        backend.replace_namespace(ns, {})
+
+    def test_pop_returns_value_once(self):
+        backend = self._backend()
+        ns, key = f"rb-pop-{id(self)}", "challenge"
+        backend.set(ns, key, {"nonce_b64": "abc", "expires_at": 999})
+        self.assertEqual(backend.pop(ns, key), {"nonce_b64": "abc", "expires_at": 999})
+        self.assertIsNone(backend.pop(ns, key), "single-use: second pop is None")
+        self.assertIsNone(backend.get(ns, key))
+        backend.replace_namespace(ns, {})
+
+    def test_health_ping_ok(self):
+        backend = self._backend()
+        ok, detail = backend.health()
+        self.assertTrue(ok, detail)
+        self.assertIn("redis backend", detail)
+
+    def test_dead_port_fails_closed(self):
+        """The deliberate fail-closed decision: an unreachable store raises
+        RedisUnavailable (request path -> 500 deny) and health() reports
+        unhealthy (/ready -> 503)."""
+        from common.storage import RedisBackend, RedisUnavailable
+        dead = RedisBackend("redis://127.0.0.1:9/0")
+        with self.assertRaises(RedisUnavailable):
+            dead.get("ns", "k")
+        ok, detail = dead.health()
+        self.assertFalse(ok)
+        self.assertIn("unavailable", detail)
+
+
+class TestAdminPortal(unittest.TestCase):
+    """Phase 2 (GAP-04/05/06): the admin portal service -- session auth,
+    device/session/policy actions over HTTP, derived metrics (JSON +
+    Prometheus text) and heuristic alerting. The portal is the FIFTH
+    service, started in setUpModule alongside the other four, sharing the
+    same state backend."""
+
+    def _portal_login(self, username, password, otp=None):
+        code = otp if otp is not None else current_totp(USERS[username]["totp_secret"])
+        return requests.post(f"{ADMIN_URL}/login", json={
+            "username": username, "password": password, "otp": code,
+        }, verify=CA_CERT_PATH, timeout=5)
+
+    def _portal(self, method, path, token=None, json_body=None):
+        headers = {}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        return requests.request(method, f"{ADMIN_URL}{path}", headers=headers,
+                                json=json_body, verify=CA_CERT_PATH, timeout=5)
+
+    @staticmethod
+    def _admin_token():
+        return requests.post(f"{ADMIN_URL}/login", json={
+            "username": "admin", "password": "Admin#2026",
+            "otp": current_totp(USERS["admin"]["totp_secret"]),
+        }, verify=CA_CERT_PATH, timeout=5).json()["token"]
+
+    def test_portal_login_wrong_password_rejected(self):
+        r = self._portal_login("admin", "Wrong#Pass1")
+        self.assertEqual(r.status_code, 401)
+        self.assertEqual(r.json()["error"], "invalid_credentials")
+
+    def test_portal_login_wrong_otp_rejected(self):
+        r = self._portal_login("admin", "Admin#2026", otp="000000")
+        self.assertEqual(r.status_code, 401)
+        self.assertEqual(r.json()["error"], "invalid_otp")
+
+    def test_portal_login_non_admin_role_forbidden(self):
+        r = self._portal_login("alice", "Intern#2026")
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(r.json()["error"], "not_admin")
+
+    def test_portal_login_success_returns_token(self):
+        r = self._portal_login("admin", "Admin#2026")
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertTrue(body["token"])
+        self.assertEqual(body["expires_in"], 900)
+
+    def test_api_requires_session_token(self):
+        r = requests.get(f"{ADMIN_URL}/api/overview", verify=CA_CERT_PATH, timeout=5)
+        self.assertEqual(r.status_code, 401)
+        self.assertEqual(r.json()["error"], "session_required")
+        r = self._portal("GET", "/api/overview", token="garbage-token")
+        self.assertEqual(r.status_code, 401)
+
+    def test_portal_approve_device_enables_attested_login(self):
+        device_id = f"portal-approve-{id(self)}"
+        _, enroll_resp = enroll_only(device_id)
+        self.assertEqual(enroll_resp.status_code, 202)  # pending, as expected
+
+        token = self._admin_token()
+        r = self._portal("POST", "/api/devices/approve",
+                         token=token, json_body={"device_id": device_id})
+        self.assertEqual(r.status_code, 200)
+
+        _, sig = enroll_and_sign(device_id)
+        login_resp = login("bob", "Manager#2026", 95, device_id=device_id,
+                           attestation_signature=sig)
+        self.assertTrue(login_resp.json()["claims"]["attested"])
+
+    def test_portal_revoke_device_sweeps_live_tokens(self):
+        device_id = f"portal-revoke-{id(self)}"
+        _, sig = enroll_and_sign(device_id)
+        login_resp = login("bob", "Manager#2026", 95, device_id=device_id,
+                           attestation_signature=sig)
+        access_token = login_resp.json()["access_token"]
+        self.assertEqual(access("docs-app", access_token).status_code, 200)
+
+        token = self._admin_token()
+        r = self._portal("POST", "/api/devices/revoke", token=token,
+                         json_body={"device_id": device_id, "reason": "test_revoke"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["swept_tokens"], 1)
+
+        resp = access("docs-app", access_token)
+        self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp.json()["error"], "token_revoked")
+
+    def test_portal_revoke_session_by_jti_and_username(self):
+        # By jti.
+        login_resp = login("alice", "Intern#2026", 90)
+        jti = login_resp.json()["claims"]["jti"]
+        access_token = login_resp.json()["access_token"]
+        token = self._admin_token()
+        r = self._portal("POST", "/api/sessions/revoke", token=token,
+                         json_body={"jti": jti})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(access("docs-app", access_token).status_code, 401)
+
+        # By username ("log out everywhere" -- partial GAP-15).
+        fresh = login("alice", "Intern#2026", 90)
+        fresh_token = fresh.json()["access_token"]
+        r = self._portal("POST", "/api/sessions/revoke", token=token,
+                         json_body={"username": "alice"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(access("docs-app", fresh_token).status_code, 401)
+
+    def test_portal_policies_list_and_reload(self):
+        token = self._admin_token()
+        r = self._portal("GET", "/api/policies", token=token)
+        self.assertEqual(r.status_code, 200)
+        policies = r.json()["policies"]
+        self.assertIn("docs-app", policies)
+        self.assertIn("finance-app", policies)
+
+        # Mutate the policy file on disk, reload through the PORTAL process,
+        # confirm its view changed -- then restore everything. Binary mode
+        # both ways (a text-mode str written to a "wb" handle raises, and a
+        # truncated policy file blocks every service's preflight); the
+        # mutation goes through a temp file + os.replace so a crash can
+        # never leave a half-written policy on disk.
+        policy_path = os.path.join(PROJECT_ROOT, "pdp", "policies.json")
+        tmp_path = policy_path + ".portal_test"
+        with open(policy_path, "rb") as f:
+            original_bytes = f.read()
+        original = json.loads(original_bytes)
+        try:
+            mutated = json.loads(original_bytes)
+            mutated["resources"]["docs-app"]["min_device_trust"] = 999
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(mutated, f)
+            os.replace(tmp_path, policy_path)
+            r = self._portal("POST", "/api/policies/reload", token=token)
+            self.assertEqual(r.status_code, 200)
+            r = self._portal("GET", "/api/policies", token=token)
+            self.assertEqual(r.json()["policies"]["docs-app"]["min_device_trust"], 999)
+        finally:
+            with open(policy_path, "wb") as f:
+                f.write(original_bytes)
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+            self._portal("POST", "/api/policies/reload", token=token)  # portal back to baseline
+        r = self._portal("GET", "/api/policies", token=token)
+        self.assertEqual(r.json()["policies"]["docs-app"]["min_device_trust"],
+                         original["resources"]["docs-app"]["min_device_trust"])
+
+    def test_portal_metrics_json_and_prometheus_text(self):
+        token = self._admin_token()
+        r = self._portal("GET", "/api/metrics", token=token)
+        self.assertEqual(r.status_code, 200)
+        snap = r.json()["metrics"]
+        for key in ("counts", "devices", "issued_tokens", "revocations",
+                    "access_attempts", "window_seconds"):
+            self.assertIn(key, snap)
+
+        r = requests.get(f"{ADMIN_URL}/metrics", verify=CA_CERT_PATH, timeout=5)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("text/plain", r.headers.get("Content-Type", ""))
+        text = r.text
+        self.assertIn("# HELP pyztna_events_total", text)
+        self.assertIn("# TYPE pyztna_devices gauge", text)
+        self.assertIn("pyztna_devices_total ", text)
+
+    def test_portal_audit_tail_limit(self):
+        token = self._admin_token()
+        r = self._portal("GET", "/api/audit?limit=3", token=token)
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertEqual(body["count"], 3)
+        events = body["events"]
+        self.assertEqual(events[0].get("event"), "admin_action",
+                         "newest event is this test's own admin action")
+        stamps = [e.get("timestamp", 0) for e in events]
+        self.assertEqual(stamps, sorted(stamps, reverse=True), "newest first")
+
+    def test_alerts_warning_on_failure_storm_and_clear(self):
+        username = f"alerttest-{id(self)}"
+        # Drive 5 failed IdP logins (6th triggers the lockout + a 429 with
+        # an account_locked audit event). Disposable username so no shared
+        # account is harmed.
+        for _ in range(5):
+            self.assertEqual(login(username, "Wrong#Pass", 90, otp="000000").status_code, 401)
+        self.assertEqual(login(username, "Wrong#Pass", 90, otp="000000").status_code, 429)
+
+        # Clear any pre-existing open alerts so cooldown dedup cannot mask
+        # this test's own alert.
+        from common.storage import get_backend
+        get_backend().replace_namespace("alerts", {})
+
+        token = self._admin_token()
+        r = self._portal("GET", "/api/alerts", token=token)
+        self.assertEqual(r.status_code, 200)
+        alerts = r.json()["alerts"]
+        self.assertTrue(
+            any(a.get("rule") == "login_failure_storm" and a.get("subject") == username
+                for a in alerts),
+            f"expected a login_failure_storm alert for {username}, got: {alerts}")
+
+        r = self._portal("POST", "/api/alerts/clear", token=token)
+        self.assertEqual(r.status_code, 200)
+        r = self._portal("GET", "/api/alerts", token=token)
+        self.assertEqual(r.json()["alerts"], [])
 
 
 if __name__ == "__main__":

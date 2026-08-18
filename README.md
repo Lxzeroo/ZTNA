@@ -24,8 +24,6 @@ Built to accompany a report on implementing ZTNA on a Windows network, following
 | Step-up authentication | `auth_time`/`amr` claims with per-resource freshness requirements | `pdp/policies.json`, PDP logic |
 | Internal CA + mutual TLS | Minimal internal CA issues per-service leaf certs; Gateway↔resource traffic requires a Gateway-issued client cert; no external OpenSSL dependency | `common/ca_utils.py`, `common/tls_utils.py`, `common/http_utils.py` |
 | Cryptographic device attestation | Challenge–response proof of possession of an enrolled device key (TPM-backed on Windows where available, with a fixed export bug — see Changelog); independent of self-reported posture | `agent/device_attestation.py`; `docs/DEVICE_ATTESTATION.md` |
-| TPM measured-boot attestation | PCRs 0–7 read from the real TPM (Windows TBS API via ctypes / Linux sysfs, zero new dependencies) and signed with the enrolled device key; verified at every login against the reference captured at enrollment → `boot_integrity` claim, an independent deny point | `common/tpm_quote.py`, `agent/device_attestation.py::read_pcrs`; `TestBootIntegrity` |
-| Signed, replay-protected posture report | The runtime posture report (score + checks) is signed with the enrolled device key and bound to the IdP's single-use challenge nonce — forge- and replay-proof → `posture_verified` claim | `common/signed_posture.py`; `TestSignedPosture` |
 | Device enrollment approval | First enrollment returns 202 and waits for admin approval instead of trust-on-first-use | `idp/device_registry.py`, `tools/manage_devices.py` |
 | Tamper-evident audit log | Hash-chained log entries; integrity verifiable after the fact | `common/audit_log.py`, `tools/verify_audit_log.py` |
 | Key rotation | Scripted rotation including an emergency-compromise path | `tools/rotate_keys.py`, `docs/KEY_ROTATION.md` |
@@ -34,13 +32,13 @@ Built to accompany a report on implementing ZTNA on a Windows network, following
 | Multi-host deployment | Every host/port configurable via env vars; bind vs. dial addresses separated; per-host cert/key provisioning; negative-control network probe tooling | `tools/provision_certs.py`, `tools/network_probe.py`, `docs/MULTI_HOST_LAB.md` |
 | Ops hygiene | `/health` + `/ready` endpoints, graceful shutdown/drain, config preflight validation before binding a port, structured JSON logs with request-id correlation, audit-log backup/restore with a manifest | `common/preflight.py`, `common/obs.py`, `tools/backup_audit_log.py` |
 | Repo hygiene / CI | MIT license; GitHub Actions running the suite on Windows + Linux across Python 3.10/3.12, dependency CVE scanning, and a guard against committing key material again (motivated by a real past leak, now inert since the CA was regenerated) | `.github/workflows/ci.yml`, `tools/check_no_secrets.py` |
-| Automated proof | **73** integration tests exercising all four services end-to-end over real HTTPS | `tests/test_ztna.py`; `docs/TEST_RESULTS_CURRENT.md` |
+| Automated proof | **52** integration tests exercising all four services end-to-end over real HTTPS | `tests/test_ztna.py`; `docs/TEST_RESULTS_HARDENED.md` |
 
 ## Known limitations — current, code-verified state
 
 The repo names these explicitly rather than burying them (see `docs/HARDENING.md` for the full drawback → fix → verification mapping of everything that *was* closed):
 
-1. **The *content* of the posture report is still self-measured by the agent.** What changed this pass: boot-chain integrity is now *independently* verified — TPM PCRs (written before the agent exists) are signed by the enrolled device key and checked against the enrollment-captured reference at every login (`boot_integrity` claim, `require_boot_integrity` policy flag) — and the runtime posture report is signed and replay-protected, so only its *authenticity and freshness* are verifiable, not its contents. A fully compromised endpoint can still sign a report describing whatever fiction it likes; the remaining true fix is external attestation via EDR/MDM federation (Option 3 in the design prompt — explicitly out of scope for this pass, noted as future work).
+1. **Device trust score is still self-reported** by the client agent — now paired with the independent, cryptographically verifiable attestation dimension above, but the posture score itself is still client-asserted. Production systems would pair this with real MDM-based external attestation.
 2. **Device enrollment is trust-on-first-use** — the first enrollment for a given `device_id` is accepted unconditionally (approval only gates *subsequent* access, not the initial claim of that ID).
 3. **No high-availability / multi-instance story yet.** Running across *separate machines* is supported and documented (`docs/MULTI_HOST_LAB.md`) — what's missing is running *several instances of the same component*: the revocation store, audit-log writer, and IdP's in-memory rate-limit/enrollment state all assume a single instance. `deploy/README.md` documents exactly what would need to change.
 4. **LDAP auth backend is structurally complete but untested** against a real directory server — don't cite it as a verified result without exercising it against one.
@@ -64,7 +62,7 @@ resources/  Two protected backends (docs-app: low sensitivity,
 agent/      Client agent: device posture check (Windows/macOS/Linux) +
             device attestation + login + resource access, incl. --watch
 tests/      Integration test suite (spins up all 4 services for real,
-            73 tests)
+            52 tests)
 dashboard/  Generates a self-contained HTML audit dashboard
 tools/      Admin CLIs: revoke_token.py, verify_audit_log.py,
             provision_certs.py, network_probe.py, manage_devices.py,
@@ -95,15 +93,15 @@ python -m venv .venv
 pip install -r requirements.txt
 .\run_all.ps1
 ```
-
-OpenSSL is **not required** — all TLS certs (including the internal CA) are generated with the `cryptography` package.
-
+CA) are generated with the `cryptography` package.
+ALLOWED
+python -m agent.client_agent --user alice --resource finance-app --demo    #
 Then, in a new terminal:
 
 ```
-python -m agent.client_agent --user alice --resource docs-app --demo       # ALLOWED
-python -m agent.client_agent --user alice --resource finance-app --demo    # DENIED (role)
-python -m agent.client_agent --user bob   --resource finance-app --demo    # ALLOWED (real device posture permitting)
+OpenSSL is **not required** — all TLS certs (including the internal 
+python -m agent.client_agent --user alice --resource docs-app --demo       #   ALLOWED (real device posture permitting)  DENIED (role)
+python -m agent.client_agent --user bob   --resource finance-app --demo    #
 python -m agent.client_agent --user carol --resource finance-app --demo --simulate-compromised  # DENIED (device trust)
 ```
 

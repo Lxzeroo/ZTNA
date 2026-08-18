@@ -46,9 +46,13 @@ State moved from a module-level dict to common/storage.py for two reasons:
   * the Gateway needs the device public key to verify token-binding proofs
     (common/token_binding.py), and it is a different process from the IdP.
 
-Challenges deliberately stay in memory: they live 30 seconds, are
-single-use, and losing them on restart is correct behaviour rather than a
-bug.
+Challenges deliberately stay in memory for the file/memory backends: they
+live 30 seconds, are single-use, and losing them on restart is correct
+behaviour rather than a bug. Under a shared backend (sqlite or redis)
+they live in the shared "challenges" namespace instead, so a challenge
+issued by one IdP instance can be consumed by another (HA pass -- see
+docs/HARDENING.md item 13); the same single-use pop semantics apply via
+the backend's atomic pop.
 """
 import base64
 import hashlib
@@ -77,6 +81,69 @@ STATUS_REVOKED = "revoked"
 _CHALLENGES = {}
 
 CHALLENGE_TTL_SECONDS = 30
+
+CHALLENGE_NAMESPACE = "challenges"
+
+
+def _shared_backend():
+    """A shared-state backend (sqlite or redis), else None. Challenges are
+    shared across IdP instances only in that mode; the file/memory
+    backends keep the historical in-memory dict (see module docstring).
+
+    Gated on the two atomicity primitives the challenge flow needs
+    (atomic_update / pop) rather than on a backend type -- SqliteBackend
+    and RedisBackend both provide them."""
+    from common.storage import get_backend
+    backend = get_backend()
+    if hasattr(backend, "atomic_update") and hasattr(backend, "pop"):
+        return backend
+    return None
+
+
+def _store_challenge(device_id: str, nonce_bytes: bytes, expires_at: float) -> None:
+    shared = _shared_backend()
+    if shared is None:
+        with _lock:
+            _CHALLENGES[device_id] = (nonce_bytes, expires_at)
+        return
+    shared.set(CHALLENGE_NAMESPACE, device_id, {
+        "nonce_b64": base64.b64encode(nonce_bytes).decode("ascii"),
+        "expires_at": expires_at,
+    })
+
+
+def _pop_challenge(device_id: str):
+    """Consume the outstanding challenge (single-use). Returns
+    (nonce_bytes, expires_at) or None."""
+    shared = _shared_backend()
+    if shared is None:
+        with _lock:
+            return _CHALLENGES.pop(device_id, None)
+    record = shared.pop(CHALLENGE_NAMESPACE, device_id)
+    if not record:
+        return None
+    try:
+        nonce = base64.b64decode(record["nonce_b64"])
+    except (ValueError, TypeError):
+        return None
+    return nonce, float(record.get("expires_at") or 0)
+
+
+def _peek_challenge(device_id: str):
+    """Look at the outstanding challenge WITHOUT consuming it (used by
+    check_challenge). Returns (nonce_bytes, expires_at) or None."""
+    shared = _shared_backend()
+    if shared is None:
+        with _lock:
+            return _CHALLENGES.get(device_id)
+    record = shared.get(CHALLENGE_NAMESPACE, device_id)
+    if not record:
+        return None
+    try:
+        nonce = base64.b64decode(record["nonce_b64"])
+    except (ValueError, TypeError):
+        return None
+    return nonce, float(record.get("expires_at") or 0)
 
 
 def key_thumbprint(public_key_pem: str) -> str:
@@ -208,8 +275,7 @@ def revoke_device(device_id: str, revoked_by: str = "admin", reason: str = "") -
 
 def issue_challenge(device_id: str) -> str:
     nonce = os.urandom(32)
-    with _lock:
-        _CHALLENGES[device_id] = (nonce, time.time() + CHALLENGE_TTL_SECONDS)
+    _store_challenge(device_id, nonce, time.time() + CHALLENGE_TTL_SECONDS)
     return base64.b64encode(nonce).decode("ascii")
 
 
@@ -241,8 +307,7 @@ def verify_and_consume(device_id: str, signature_b64: str) -> bool:
     an expired challenge from a device awaiting approval, and those have
     completely different remedies.
     """
-    with _lock:
-        challenge = _CHALLENGES.pop(device_id, None)
+    challenge = _pop_challenge(device_id)
 
     if challenge is None:
         obs.info("idp", "attestation_failed", device_id=device_id,
@@ -300,8 +365,7 @@ def check_challenge(device_id: str, nonce_b64: str) -> bool:
 
     Returns False for every failure mode, logging which one.
     """
-    with _lock:
-        challenge = _CHALLENGES.get(device_id)
+    challenge = _peek_challenge(device_id)
 
     if challenge is None:
         obs.info("idp", "challenge_check_failed", device_id=device_id,
@@ -334,3 +398,6 @@ def reset_for_tests() -> None:
     with _lock:
         _CHALLENGES.clear()
     get_backend().replace_namespace(NAMESPACE, {})
+    shared = _shared_backend()
+    if shared is not None:
+        shared.replace_namespace(CHALLENGE_NAMESPACE, {})

@@ -1,7 +1,8 @@
 # PyZTNA -- launch every service in its own PowerShell window.
 # Run from the project root:  .\run_all.ps1
 #
-# Opens 4 windows: Identity Provider, Gateway, docs-app, finance-app.
+# Opens 5 windows: Identity Provider, Gateway, docs-app, finance-app,
+# and the admin portal (https://127.0.0.1:9103).
 # Close the windows (or Ctrl+C in each) to stop the corresponding service.
 
 $root = $PSScriptRoot
@@ -30,9 +31,11 @@ Start-Service-Window "python -m resources.docs_app"
 Start-Service-Window "python -m resources.finance_app"
 Start-Sleep -Seconds 1
 Start-Service-Window "python -m gateway.gateway_server"
+Start-Sleep -Seconds 1
+Start-Service-Window "python -m admin.admin_server"
 
 Write-Host ""
-Write-Host "All 4 services launching in separate windows." -ForegroundColor Green
+Write-Host "All 5 services launching in separate windows." -ForegroundColor Green
 Write-Host "Each runs a startup preflight check first (common/preflight.py); a" -ForegroundColor Green
 Write-Host "window that closes immediately failed it -- re-run that one module" -ForegroundColor Green
 Write-Host "directly to read the error." -ForegroundColor Green
@@ -50,3 +53,5 @@ Write-Host "  python -m tools.manage_devices --list --pending-only"
 Write-Host "  python -m tools.manage_devices --approve <device_id>"
 Write-Host "then re-run the bob command. That is the control working, not a failure."
 Write-Host "See docs/PRODUCTION_READINESS.md section 3." -ForegroundColor Yellow
+Write-Host ""
+Write-Host "Admin portal: https://127.0.0.1:9103 -- sign in with the admin account." -ForegroundColor Green

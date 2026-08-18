@@ -41,6 +41,36 @@ FINANCE_APP_HOST = os.environ.get("ZTNA_FINANCE_APP_HOST", "127.0.0.1")
 FINANCE_APP_PORT = int(os.environ.get("ZTNA_FINANCE_APP_PORT", "9102"))
 FINANCE_APP_BIND_HOST = os.environ.get("ZTNA_FINANCE_APP_BIND_HOST", FINANCE_APP_HOST)
 
+# --- Admin portal (Phase 2: GAP-04/05/06) ---
+# Loopback-bound by default like the protected resources -- it is the
+# management plane, not something to expose casually. For remote admin,
+# set ZTNA_ADMIN_BIND_HOST=0.0.0.0 AND put it behind a reverse proxy
+# (deploy/README.md); /metrics is deliberately unauthenticated, so keep
+# it loopback-only or proxy-restricted.
+ADMIN_HOST = os.environ.get("ZTNA_ADMIN_HOST", "127.0.0.1")
+ADMIN_PORT = int(os.environ.get("ZTNA_ADMIN_PORT", "9103"))
+ADMIN_BIND_HOST = os.environ.get("ZTNA_ADMIN_BIND_HOST", ADMIN_HOST)
+
+# Portal sessions are random bearer tokens stored server-side (namespace
+# "admin_sessions"), so they are revocable and carry no gateway interplay.
+ADMIN_SESSION_TTL = int(os.environ.get("ZTNA_ADMIN_SESSION_TTL", "900"))
+
+# Metrics/alerts are DERIVED from the audit log + shared state backend in
+# the admin process -- no per-request hooks anywhere. Windowed counters
+# look back this far (seconds).
+METRICS_WINDOW_SECONDS = int(os.environ.get("ZTNA_METRICS_WINDOW_SECONDS", "300"))
+
+# Alert evaluation: background thread interval in the admin service
+# (0 disables the thread; /api/alerts still evaluates on demand).
+ALERT_INTERVAL = int(os.environ.get("ZTNA_ALERT_INTERVAL", "30"))
+# An identical open alert (same rule + subject) is not re-raised within
+# this many seconds of the previous one.
+ALERT_COOLDOWN_SECONDS = int(os.environ.get("ZTNA_ALERT_COOLDOWN_SECONDS", "120"))
+ACCESS_DENY_SPIKE_THRESHOLD = int(os.environ.get("ZTNA_ACCESS_DENY_SPIKE_THRESHOLD", "10"))
+ACCESS_DENY_RATE_MIN_ATTEMPTS = int(os.environ.get("ZTNA_ACCESS_DENY_RATE_MIN_ATTEMPTS", "5"))
+ACCESS_DENY_RATE_MAX = float(os.environ.get("ZTNA_ACCESS_DENY_RATE_MAX", "0.5"))
+ATTESTATION_DENY_THRESHOLD = int(os.environ.get("ZTNA_ATTESTATION_DENY_THRESHOLD", "3"))
+
 # Additional SubjectAltName entries to place on issued certificates, as a
 # comma-separated list of hostnames and/or IP addresses. Required in a
 # multi-host deployment: a certificate that only carries "localhost" and
@@ -150,11 +180,24 @@ POLICIES_FILE = os.path.join(PROJECT_ROOT, "pdp", "policies.json")
 
 # --- State backend (production-readiness revision) ---
 # Where request-path state (revocation list, login failure counts, device
-# registry) lives. "file" reproduces the historical single-host behaviour.
+# registry) lives. "file" reproduces the historical single-host behaviour;
+# "sqlite" (HA pass) and "redis" (GAP-07) share it across instances.
 # See common/storage.py for why this is now an explicit choice, and
 # docs/HARDENING.md for what must change before running >1 instance.
 STATE_BACKEND = os.environ.get("ZTNA_STATE_BACKEND", "file")
 STATE_DIR = os.environ.get("ZTNA_STATE_DIR", os.path.join(LOG_DIR, "state"))
+
+# Where the sqlite backend lives when ZTNA_STATE_BACKEND=sqlite (HA pass).
+# Keep it on a LOCAL disk: SQLite WAL mode relies on filesystem locking
+# that network filesystems (NFS/SMB) do not provide reliably -- see
+# common/storage.py and deploy/README.md's HA section.
+SQLITE_PATH = os.environ.get("ZTNA_SQLITE_PATH", os.path.join(STATE_DIR, "ztna_state.db"))
+
+# Where the redis backend connects when ZTNA_STATE_BACKEND=redis (GAP-07).
+# redis://[password@]host:port/db -- parsed with urllib.parse. The RESP2
+# client in common/storage.py speaks no TLS (rediss:// is out of scope):
+# keep redis on a trusted network or tunnel it.
+REDIS_URL = os.environ.get("ZTNA_REDIS_URL", "redis://127.0.0.1:6379/0")
 
 DEVICE_REGISTRY_PATH = os.path.join(STATE_DIR, "devices.json")
 
@@ -223,6 +266,18 @@ CERT_EXPIRY_WARN_DAYS = int(os.environ.get("ZTNA_CERT_EXPIRY_WARN_DAYS", "21"))
 # so a real deployment can ship them to a SIEM without scraping prose.
 JSON_LOGS = os.environ.get("ZTNA_JSON_LOGS", "0") not in ("0", "false", "False")
 LOG_LEVEL = os.environ.get("ZTNA_LOG_LEVEL", "INFO").upper()
+
+# --- Multi-instance audit log (HA pass) ---
+# Off by default: the single logs/access_log.jsonl hash chain is the
+# historical single-writer behavior. When on, each service process appends
+# to its own per-instance segment file under AUDIT_SEGMENT_DIR and a merge
+# step (common/audit_merge.py, or `python -m tools.verify_audit_log --merge`)
+# produces the one canonical chain. Concurrent writers to the single shared
+# file would interleave read-modify-write of the chain head and corrupt it,
+# which is exactly what segmentation exists to prevent -- see
+# docs/HARDENING.md item 14 and deploy/README.md's HA section.
+AUDIT_SEGMENTED = os.environ.get("ZTNA_AUDIT_SEGMENTED", "0") not in ("0", "false", "False")
+AUDIT_SEGMENT_DIR = os.environ.get("ZTNA_AUDIT_SEGMENT_DIR", os.path.join(LOG_DIR, "segments"))
 # Header used to carry a correlation id across IdP -> Gateway -> resource.
 CORRELATION_HEADER = "X-Request-Id"
 

@@ -54,6 +54,25 @@ CHECKS = [
     ("pdp/policy_engine.py", "require_signed_posture", "PDP enforces signed-posture policy"),
     ("common/jwt_utils.py", "boot_integrity", "Tokens carry the boot_integrity claim"),
     ("common/jwt_utils.py", "posture_verified", "Tokens carry the posture_verified claim"),
+    # --- multi-instance / HA pass (docs/HARDENING.md items 13-14) ---
+    ("common/storage.py", "class SqliteBackend", "SQLite shared-state backend present"),
+    ("common/storage.py", "atomic_update", "Atomic read-modify-write primitive present"),
+    ("common/config.py", "AUDIT_SEGMENTED", "Segmented audit log configurable"),
+    ("common/audit_log.py", "instance_id()", "Per-instance audit segment identity"),
+    ("common/revocation.py", "legacy_revocation_imported", "Revocation legacy-file import wired"),
+    ("common/token_store.py", "NAMESPACE", "Issued-token index on the state backend"),
+    ("pdp/policies.json", "require_boot_integrity", "Boot-integrity policy flag shipped"),
+    # --- redis state backend pass (GAP-07, docs/HARDENING.md item 15) ---
+    ("common/storage.py", "class RedisBackend", "Redis shared-state backend present"),
+    ("common/storage.py", "RedisUnavailable", "Redis backend fails closed"),
+    ("common/config.py", "REDIS_URL", "Redis URL configurable"),
+    # --- admin portal / metrics / alerts pass (GAP-04/05/06) ---
+    ("admin/admin_server.py", "class AdminHandler", "Admin portal service present"),
+    ("admin/admin_server.py", "admin_sessions", "Portal sessions stored server-side"),
+    ("common/metrics.py", "def snapshot", "Derived metrics snapshot present"),
+    ("common/metrics.py", "render_prometheus", "Prometheus text renderer present"),
+    ("common/alerts.py", "evaluate_alerts", "Alert rule evaluator present"),
+    ("pdp/policy_engine.py", "list_resources", "Policy resource inventory exposed"),
 ]
 
 REQUIRED_FILES = [
@@ -71,6 +90,12 @@ REQUIRED_FILES = [
     "LICENSE", ".github/workflows/ci.yml",
     # device-trust pass
     "common/tpm_quote.py", "common/signed_posture.py",
+    # multi-instance / HA pass
+    "common/audit_merge.py",
+    # redis state backend pass (GAP-07)
+    "docker-compose.redis-test.yml",
+    # admin portal / metrics / alerts pass (GAP-04/05/06)
+    "admin/admin_server.py", "common/metrics.py", "common/alerts.py",
 ]
 
 # Markers that must be ABSENT -- these indicate a stale pre-hardening file.
@@ -114,7 +139,9 @@ def main():
         sys.exit(1)
 
     print(f"OK -- all {total} checks passed. This is a complete, correctly-wired v2.1.1 tree.")
-    print("\nNext: python -m unittest tests.test_ztna -v      (expect 73 tests, OK)")
+    print("\nNext: python -m unittest tests.test_ztna -v      "
+          "(expect 98 tests -- 8 Redis-backend tests skip unless "
+          "ZTNA_REDIS_URL points at a live server, OK)")
     sys.exit(0)
 
 

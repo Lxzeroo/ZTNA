@@ -44,7 +44,7 @@ from common.config import (
     SERVICE_CERT_DIR, STATE_DIR, LOG_DIR, POLICIES_FILE, MTLS_ENABLED,
     TOKEN_TTL_SECONDS, CERT_EXPIRY_WARN_DAYS, STATE_BACKEND,
     REQUIRE_DEVICE_APPROVAL, TOKEN_BINDING_ENABLED,
-    BOOT_INTEGRITY_ENABLED, SIGNED_POSTURE_ENABLED,
+    BOOT_INTEGRITY_ENABLED, SIGNED_POSTURE_ENABLED, AUDIT_SEGMENTED,
 )
 
 ERROR = "ERROR"
@@ -341,7 +341,21 @@ def collect_findings(service: str):
             WARN, "state_backend_memory",
             "State backend is 'memory': revocations and lockouts are lost on restart "
             "and are not shared across instances.",
-            "Use ZTNA_STATE_BACKEND=file for anything but tests.",
+            "Use ZTNA_STATE_BACKEND=sqlite for multi-instance deployments, or "
+            "file for a single host; memory is for tests only.",
+        ))
+    if STATE_BACKEND == "sqlite" and not AUDIT_SEGMENTED:
+        # Multi-instance with a single shared audit chain file is worse than
+        # useless: each instance would read-modify-write the chain head and
+        # corrupt the chain for everyone. Segmentation is the multi-writer
+        # audit design -- require the pair together.
+        findings.append(_finding(
+            WARN, "sqlite_audit_not_segmented",
+            "State backend is 'sqlite' but the audit log is NOT segmented "
+            "(ZTNA_AUDIT_SEGMENTED=0): every instance would append to the same "
+            "logs/access_log.jsonl, corrupting the hash chain.",
+            "Set ZTNA_AUDIT_SEGMENTED=1 in multi-instance deployments, and run "
+            "`python -m tools.verify_audit_log --merge` on a schedule.",
         ))
     if TOKEN_TTL_SECONDS > 3600:
         findings.append(_finding(
@@ -393,7 +407,7 @@ def run_preflight(service: str, strict: bool = True, exit_on_error: bool = True)
 
 def main():
     service = sys.argv[1] if len(sys.argv) > 1 else "all"
-    services = ["idp", "gateway", "docs-app", "finance-app"] if service == "all" else [service]
+    services = ["idp", "gateway", "docs-app", "finance-app", "admin"] if service == "all" else [service]
     worst = 0
     for svc in services:
         print(f"\n=== preflight: {svc} ===")
