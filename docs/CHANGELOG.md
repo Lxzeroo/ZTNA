@@ -1,5 +1,64 @@
 # Changelog / Bug Fix Log
 
+## Feature: Admin portal, live metrics and alerting pass (GAP-04/05/06)
+
+Closes Phase 2 of the gap roadmap; GAP-15 partially (portal session view
++ per-user revoke = "log out everywhere"). Test count 86 -> 98
+(`TestAdminPortal`, 12 tests). Full Was/Now/Verify: `docs/HARDENING.md`
+items 16-18.
+
+**Admin portal (`admin/admin_server.py`)** -- a fifth PyZTNA service at
+`https://127.0.0.1:9103` (loopback by default; `ZTNA_ADMIN_BIND_HOST`
+for remote, behind a reverse proxy). Single-file browser UI (embedded
+CSS + vanilla JS polling, no CDN) over a JSON API whose actions call the
+same module functions the admin CLIs wrap -- device approve/revoke with
+the live-token sweep, session revocation by jti or username (the latter
+also ends the user's portal sessions), policy view/reload, audit tail,
+alert clearing. Auth: password + TOTP through the same pluggable auth
+backend as the IdP, role == admin, the same lockout-before-credentials
+ordering, and server-side sessions (random 32-byte tokens, SHA-256
+stored in backend namespace `admin_sessions`, TTL 900s). Every portal
+action lands in the hash-chained audit log as `event="admin_action"`.
+
+**Live metrics (`common/metrics.py`)** -- DERIVED, not instrumented: the
+snapshot is computed from the audit log (windowed counts per user,
+resource and denial reason; attestation/boot-integrity denials;
+lockouts; backend errors) plus the shared state backend (devices by
+status, issued tokens, revocations, PCR-reference ages). Zero overhead
+in the IdP/Gateway request paths, and the dashboard literally shows what
+the audit trail proves. Served as JSON (`/api/metrics`, session-authed)
+and Prometheus text exposition (`/metrics`, hand-rendered, unauthenticated
+by design, loopback-bound) -- closing the "no metrics endpoint" item in
+`docs/PRODUCTION_READINESS.md`.
+
+**Alerting (`common/alerts.py`)** -- four heuristic rules over each
+snapshot: login-failure storm / lockouts (warning), denial spikes or
+high deny-rates (warning), repeated attestation or boot-integrity
+denials (critical), backend-unreachable (error). Raised on a background
+thread (`ZTNA_ALERT_INTERVAL`) and on demand, stored in the shared
+backend, deduped by rule+subject within a cooldown, and viewable/
+clearable in the portal. Clearing moves alerts to a graveyard the dedup
+keeps honoring -- dismissing a storm does not re-arm it instantly.
+
+**Honest scope (not hidden):** metrics lag the segments in HA mode
+until a merge runs (the audit chain's own eventual-consistency model);
+`/api/policies/reload` reloads the portal process only; portal and IdP
+login-limiters are separate per process under the file backend (shared
+under sqlite/redis); alert rules are fixed thresholds, no
+acknowledge/escalate workflow, no webhook/email channels.
+
+**One bug found while implementing, kept deliberately:** the policies
+test's first version restored `pdp/policies.json` by opening it in
+binary mode and writing a text-mode string -- the open truncated the
+file and the write raised, leaving a zero-byte policy file that blocked
+every service's preflight. The fix (binary reads, temp-file +
+os.replace for the mutation itself) means a crash can never leave a
+half-written policy on disk. A second, subtler bug in the alert design
+was fixed in the same pass: "Clear alerts" originally wiped the dedup
+history, so the on-demand evaluator instantly re-raised the still-
+present condition; cleared alerts now live in a graveyard that dedup
+honors for the cooldown.
+
 ## Feature: Redis state backend pass (GAP-07)
 
 Closes GAP-07 and re-scopes GAP-03 out of existence (see

@@ -256,9 +256,17 @@ Named rather than quietly skipped, in the tradition of `docs/HARDENING.md`:
   in `common/token_binding.py` is the last in-memory request-path state,
   and the interface exists to move it the same way.
 - **No metrics endpoint.** Logs are structured, but there is no
-  Prometheus-style scrape target.
+  Prometheus-style scrape target. (Resolved in the Phase-2 pass:
+  `GET /metrics` on the admin service serves hand-rendered Prometheus
+  text -- audit-derived, eventual in HA mode until a merge runs. See
+  `docs/HARDENING.md` item 17.)
 - **PyJWT pinned to 2.3.0** (October 2021). Not exploitable here —
   `verify_token` passes `algorithms=["RS256"]` explicitly, the documented
   mitigation for CVE-2022-29217 — but the pin should be bumped.
 - **No admin UI, no self-service enrollment, no "log out everywhere".**
+  (Partially resolved in the Phase-2 pass: the admin portal provides the
+  UI, session revocation by jti and by user ("log out everywhere"), and
+  device management -- see `docs/HARDENING.md` item 16. Self-service
+  enrollment remains deliberately absent: enrollment approval is the
+  control, not a convenience feature.)
 - **TCP brokering** for SSH/RDP/databases remains out of scope.

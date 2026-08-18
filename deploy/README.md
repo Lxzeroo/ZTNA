@@ -31,6 +31,13 @@ check, or PDP call -- they sit in front of it. If you skip the reverse
 proxy, the system still works (as in `docs/WINDOWS_SETUP.md`'s single-host
 walkthrough); you just lose the edge-level protections above.
 
+The **admin portal** (`https://127.0.0.1:9103`, Phase 2) is loopback-bound
+by default. If it must be reachable remotely, put it behind this same
+reverse proxy with its own rate limits (`ZTNA_ADMIN_BIND_HOST=0.0.0.0`
+then proxy `/` to 9103) -- and leave `/metrics` unexposed: it is
+deliberately unauthenticated for Prometheus scrapers, so keep it on the
+loopback or proxy-restrict it.
+
 ## High availability (implemented -- wiring)
 
 The Gateway is horizontally scalable as-is: JWT verification is stateless

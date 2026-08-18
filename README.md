@@ -33,9 +33,11 @@ Built to accompany a report on implementing ZTNA on a Windows network, following
 | Pluggable auth backend | Local directory today; LDAP backend implemented but **not** exercised against a real directory server | `idp/auth_backends.py` |
 | Multi-host deployment | Every host/port configurable via env vars; bind vs. dial addresses separated; per-host cert/key provisioning; negative-control network probe tooling | `tools/provision_certs.py`, `tools/network_probe.py`, `docs/MULTI_HOST_LAB.md` |
 | Multi-instance / HA | Shared state backend (SQLite WAL or Redis) for revocation, rate-limit lockouts, challenges and the device registry across instances; per-instance segmented audit log merged into one canonical hash chain | `common/storage.py::SqliteBackend`/`RedisBackend`, `common/audit_merge.py`; `TestMultiInstance`; `deploy/README.md` |
+| Web admin portal | Browser UI for devices (approve/revoke), sessions (revoke by jti or user), policies (view/reload), audit, alerts — server-side session auth (password + TOTP, admin role), loopback-bound by default | `admin/admin_server.py`; `TestAdminPortal` |
+| Live monitoring + alerting | Metrics derived from the audit log + shared state (zero request-path overhead), served as JSON and Prometheus text (`/metrics`); heuristic alerts (credential stuffing, denial spikes, device-tampering signals, backend outages) on a background thread | `common/metrics.py`, `common/alerts.py`; `TestAdminPortal` |
 | Ops hygiene | `/health` + `/ready` endpoints, graceful shutdown/drain, config preflight validation before binding a port, structured JSON logs with request-id correlation, audit-log backup/restore with a manifest | `common/preflight.py`, `common/obs.py`, `tools/backup_audit_log.py` |
 | Repo hygiene / CI | MIT license; GitHub Actions running the suite on Windows + Linux across Python 3.10/3.12, dependency CVE scanning, and a guard against committing key material again (motivated by a real past leak, now inert since the CA was regenerated) | `.github/workflows/ci.yml`, `tools/check_no_secrets.py` |
-| Automated proof | **86** integration tests exercising all services end-to-end over real HTTPS (including two-IdP/two-Gateway multi-instance runs); 8 Redis-backend tests run when `ZTNA_REDIS_URL` points at a live server (CI does) | `tests/test_ztna.py`; `docs/TEST_RESULTS_CURRENT.md` |
+| Automated proof | **98** integration tests exercising all services end-to-end over real HTTPS (including two-IdP/two-Gateway multi-instance runs and the admin portal); 8 Redis-backend tests run when `ZTNA_REDIS_URL` points at a live server (CI does) | `tests/test_ztna.py`; `docs/TEST_RESULTS_CURRENT.md` |
 
 ## Known limitations — current, code-verified state
 
@@ -53,7 +55,8 @@ Each is a legitimate, citable "future work" item.
 
 ```
 common/     shared config, RS256 JWT helpers, internal CA + mTLS, rate
-            limiting, revocation, hash-chained audit logging, TOTP
+            limiting, revocation, hash-chained audit logging, TOTP,
+            derived metrics (metrics.py), heuristic alerting (alerts.py)
 idp/        Identity Provider — password + MFA (+ pluggable local/LDAP
             backend) -> RS256 JWT
 pdp/        Policy Decision Point — ABAC engine, policy externalized to
@@ -64,10 +67,13 @@ resources/  Two protected backends (docs-app: low sensitivity,
             finance-app: high sensitivity), mTLS-only
 agent/      Client agent: device posture check (Windows/macOS/Linux) +
             device attestation + login + resource access, incl. --watch
-tests/      Integration test suite (spins up all 4 services for real,
-            86 tests, incl. a two-IdP/two-Gateway multi-instance fixture
-            and 8 redis-backend tests gated on ZTNA_REDIS_URL)
+tests/      Integration test suite (spins up all 5 services for real,
+            98 tests, incl. a two-IdP/two-Gateway multi-instance fixture,
+            the admin portal, and 8 redis-backend tests gated on
+            ZTNA_REDIS_URL)
 dashboard/  Generates a self-contained HTML audit dashboard
+admin/      Web admin portal (devices, sessions, policies, audit,
+            alerts) + live metrics (JSON + Prometheus) -- Phase 2
 tools/      Admin CLIs: revoke_token.py, verify_audit_log.py,
             provision_certs.py, network_probe.py, manage_devices.py,
             rotate_keys.py, backup_audit_log.py, check_no_secrets.py
@@ -142,12 +148,20 @@ python -m unittest tests.test_ztna -v
 ## Admin / verification tools
 
 ```
+python -m admin.admin_server                   # web admin portal + live metrics (https://127.0.0.1:9103)
 python -m dashboard.generate_dashboard        # rebuild HTML audit dashboard
 python -m tools.verify_audit_log               # verify hash-chain integrity
 python -m tools.revoke_token --jti <token-id>   # revoke one session
 python -m tools.revoke_token --user bob         # revoke all of bob's sessions
 python -m agent.device_posture                  # show this machine's posture score breakdown
 ```
+
+The admin portal (started automatically by `run_all.ps1` / `run_all.sh`)
+signs in with the `admin` account (password + TOTP) and covers device
+approval/revocation, session revocation, policy viewing/reloading, the
+audit trail, and open alerts. `GET /metrics` on it serves Prometheus
+text (unauthenticated, loopback-bound by default); everything else
+requires a portal session.
 
 ## Recommended next course of action
 

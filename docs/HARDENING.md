@@ -362,6 +362,98 @@ atomic_update with no lost updates and the dead-port fail-closed test;
 the CI `redis-tests` job runs the whole suite with a redis service
 container.
 
+## Admin portal, live metrics and alerting pass (GAP-04/05/06)
+
+### 16. Administration was CLI-only
+
+**Was:** device approval/revocation, token revocation and policy
+reloading lived in CLIs (`tools/manage_devices.py`,
+`tools/revoke_token.py`) -- correct, but unusable from anywhere except a
+shell on the host.
+
+**Now:** `admin/admin_server.py` is a fifth PyZTNA service (default
+`https://127.0.0.1:9103`, loopback-bound like the protected resources).
+A single-file browser UI (embedded CSS + vanilla JS polling, no CDN) and
+a JSON API expose device approve/revoke (with the same live-token sweep
+the CLI does), session revocation by jti or by user (the latter also
+ends that user's portal sessions -- "log out everywhere", the GAP-15
+surface that naturally lands here), policy viewing + reload, the audit
+tail, and alert clearing. Auth is server-side: password + TOTP through
+the SAME pluggable auth backend as the IdP, role must be `admin`, the
+per-username rate limiter applies with the same
+lockout-before-credentials ordering, and sessions are random 32-byte
+bearer tokens stored hashed in the shared backend (namespace
+`admin_sessions`, TTL `ZTNA_ADMIN_SESSION_TTL`) -- revocable and with no
+interplay with agent tokens. Every portal action is written to the
+hash-chained audit log as `event="admin_action"`.
+
+**Honest scope:** under the default file backend each PROCESS keeps its
+own in-memory rate limiter, so portal login failures and IdP login
+failures count separately per process (genuinely shared only under
+sqlite/redis); `POST /api/policies/reload` reloads the PORTAL process's
+policy cache -- gateways hold their own and pick the file up on
+restart; the UI renders all user-controlled strings via `textContent`.
+
+**Verify:** `tests/test_ztna.py::TestAdminPortal` (12 tests) -- session
+auth and role gating, device approval enabling attested logins, device
+revocation sweeping live tokens, session revocation by jti and
+username, policy reload, audit tail.
+
+### 17. No metrics endpoint
+
+**Was:** the only visibility was a static dashboard regenerated on
+demand (`dashboard/generate_dashboard.py`); `docs/PRODUCTION_READINESS.md`
+named "no Prometheus-style scrape target" as open.
+
+**Now:** `common/metrics.py::snapshot()` derives a full metrics picture
+-- windowed counts of authentications, accesses (per resource, per
+user, per denial reason), attestation/boot-integrity denials, lockouts
+and backend errors -- from the hash-chained audit log, plus current
+gauges from the shared state backend (devices by status, issued tokens,
+revocations, lockouts, PCR-reference ages, open alerts). The admin
+service serves it as JSON (`/api/metrics`, session-authed) and as
+Prometheus text exposition (`/metrics`, hand-rendered, no dependency).
+
+**Honest scope:** metrics are DERIVED, not instrumented -- the request
+path is untouched, and the dashboard literally shows what the audit
+trail proves. The cost is the audit log's own consistency model: in HA
+mode the canonical chain lags the segments until a merge runs
+(eventual). `/metrics` is unauthenticated (scrapers don't auth) and
+loopback-bound by default -- exposing it remotely without a proxy is
+documented as a mistake.
+
+**Verify:** `tests/test_ztna.py::TestAdminPortal::test_portal_metrics_json_and_prometheus_text`
+(JSON shape + `# HELP`/`# TYPE` text that parses).
+
+### 18. No alerting
+
+**Was:** nothing watched the metrics -- a credential-stuffing run or a
+spike in policy violations was only visible to whoever happened to be
+reading logs.
+
+**Now:** `common/alerts.py` evaluates four heuristic rules against each
+metrics snapshot: `login_failure_storm` (one username at/over the
+lockout threshold, or a lockout event), `policy_violation_spike`
+(denial count or deny-rate thresholds), `device_tampering` (repeated
+attestation/boot-integrity denials -- critical), and
+`backend_unreachable`. Alerts live in the shared backend (namespace
+`alerts`), raised on a background thread in the admin service
+(`ZTNA_ALERT_INTERVAL`, default 30s; on-demand evaluation on every
+`/api/alerts` call) and viewable/clearable in the portal. Dedup is
+cooldown-based (same rule + subject within
+`ZTNA_ALERT_COOLDOWN_SECONDS`), and clearing moves alerts to a graveyard
+that dedup keeps honoring -- dismissing a storm does not re-arm it
+instantly.
+
+**Honest scope:** every count behind an alert is an audit-log entry, so
+alerts are defensible after the fact; but the rules are fixed
+thresholds on classroom-scale data (no baselining, no
+acknowledge/resolve/escalate workflow, no webhook/email channels --
+named as future work).
+
+**Verify:** `tests/test_ztna.py::TestAdminPortal::test_alerts_warning_on_failure_storm_and_clear`
+(drives a real lockout through the IdP, sees the alert, clears it).
+
 ## Explicitly NOT addressed in this pass (named, not silently skipped)
 
 - **TOFU device enrollment** (`idp/device_registry.py`): first enrollment
@@ -407,8 +499,8 @@ container.
 The original suite was 19 tests (`docs/TEST_RESULTS.md`). The hardening
 revision raised it to 39 (`docs/TEST_RESULTS_HARDENED.md`), the
 production-readiness pass to 57, the device-trust pass to 73, the
-multi-instance/HA pass to 78, and the redis-backend pass adds
-`TestRedisBackend` (8 tests, gated on a live redis via
-`ZTNA_REDIS_URL`) for a total of 86 -- see `tests/test_ztna.py` for the
-current full list and `docs/TEST_RESULTS_CURRENT.md` for the most recent
-captured run.
+multi-instance/HA pass to 78, the redis-backend pass to 86 (8 gated on
+`ZTNA_REDIS_URL`), and the admin-portal/metrics/alerts pass adds
+`TestAdminPortal` (12 tests) for a total of 98 -- see
+`tests/test_ztna.py` for the current full list and
+`docs/TEST_RESULTS_CURRENT.md` for the most recent captured run.

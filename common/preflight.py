@@ -407,7 +407,7 @@ def run_preflight(service: str, strict: bool = True, exit_on_error: bool = True)
 
 def main():
     service = sys.argv[1] if len(sys.argv) > 1 else "all"
-    services = ["idp", "gateway", "docs-app", "finance-app"] if service == "all" else [service]
+    services = ["idp", "gateway", "docs-app", "finance-app", "admin"] if service == "all" else [service]
     worst = 0
     for svc in services:
         print(f"\n=== preflight: {svc} ===")

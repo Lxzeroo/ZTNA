@@ -66,6 +66,13 @@ CHECKS = [
     ("common/storage.py", "class RedisBackend", "Redis shared-state backend present"),
     ("common/storage.py", "RedisUnavailable", "Redis backend fails closed"),
     ("common/config.py", "REDIS_URL", "Redis URL configurable"),
+    # --- admin portal / metrics / alerts pass (GAP-04/05/06) ---
+    ("admin/admin_server.py", "class AdminHandler", "Admin portal service present"),
+    ("admin/admin_server.py", "admin_sessions", "Portal sessions stored server-side"),
+    ("common/metrics.py", "def snapshot", "Derived metrics snapshot present"),
+    ("common/metrics.py", "render_prometheus", "Prometheus text renderer present"),
+    ("common/alerts.py", "evaluate_alerts", "Alert rule evaluator present"),
+    ("pdp/policy_engine.py", "list_resources", "Policy resource inventory exposed"),
 ]
 
 REQUIRED_FILES = [
@@ -87,6 +94,8 @@ REQUIRED_FILES = [
     "common/audit_merge.py",
     # redis state backend pass (GAP-07)
     "docker-compose.redis-test.yml",
+    # admin portal / metrics / alerts pass (GAP-04/05/06)
+    "admin/admin_server.py", "common/metrics.py", "common/alerts.py",
 ]
 
 # Markers that must be ABSENT -- these indicate a stale pre-hardening file.
@@ -131,7 +140,7 @@ def main():
 
     print(f"OK -- all {total} checks passed. This is a complete, correctly-wired v2.1.1 tree.")
     print("\nNext: python -m unittest tests.test_ztna -v      "
-          "(expect 86 tests -- 8 Redis-backend tests skip unless "
+          "(expect 98 tests -- 8 Redis-backend tests skip unless "
           "ZTNA_REDIS_URL points at a live server, OK)")
     sys.exit(0)
 

@@ -50,6 +50,7 @@ from idp.users_db import USERS
 _SCHEME = _tls_scheme()
 IDP_URL = f"{_SCHEME}://127.0.0.1:9000"
 GATEWAY_URL = f"{_SCHEME}://127.0.0.1:9200"
+ADMIN_URL = f"{_SCHEME}://127.0.0.1:9103"
 
 _procs = {}
 _service_logs = {}  # module name -> captured stdout/stderr file path
@@ -205,8 +206,9 @@ def setUpModule():
 
     # Check BEFORE starting anything -- a stale service on one of these ports
     # would otherwise silently serve some of our requests. 9010/9011/9210/9211
-    # are the TestMultiInstance ports (HA pass).
-    _assert_ports_free([9000, 9200, 9101, 9102, 9010, 9011, 9210, 9211])
+    # are the TestMultiInstance ports (HA pass); 9103 is the admin portal
+    # (Phase 2).
+    _assert_ports_free([9000, 9200, 9101, 9102, 9103, 9010, 9011, 9210, 9211])
 
     # Ctrl+C during a long run must not orphan the services; without this the
     # next run inherits four zombies holding the ports.
@@ -216,10 +218,12 @@ def setUpModule():
     _procs["gateway"] = _start("gateway.gateway_server")
     _procs["docs"] = _start("resources.docs_app")
     _procs["finance"] = _start("resources.finance_app")
+    _procs["admin"] = _start("admin.admin_server")
 
     ready = (
         _wait_ready_idp_gateway(f"{IDP_URL}/health")
         and _wait_ready_idp_gateway(f"{GATEWAY_URL}/health")
+        and _wait_ready_idp_gateway(f"{ADMIN_URL}/health")
         and _wait_ready_resource("127.0.0.1", 9101)
         and _wait_ready_resource("127.0.0.1", 9102)
     )
@@ -1831,6 +1835,213 @@ class TestRedisBackend(unittest.TestCase):
         ok, detail = dead.health()
         self.assertFalse(ok)
         self.assertIn("unavailable", detail)
+
+
+class TestAdminPortal(unittest.TestCase):
+    """Phase 2 (GAP-04/05/06): the admin portal service -- session auth,
+    device/session/policy actions over HTTP, derived metrics (JSON +
+    Prometheus text) and heuristic alerting. The portal is the FIFTH
+    service, started in setUpModule alongside the other four, sharing the
+    same state backend."""
+
+    def _portal_login(self, username, password, otp=None):
+        code = otp if otp is not None else current_totp(USERS[username]["totp_secret"])
+        return requests.post(f"{ADMIN_URL}/login", json={
+            "username": username, "password": password, "otp": code,
+        }, verify=CA_CERT_PATH, timeout=5)
+
+    def _portal(self, method, path, token=None, json_body=None):
+        headers = {}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        return requests.request(method, f"{ADMIN_URL}{path}", headers=headers,
+                                json=json_body, verify=CA_CERT_PATH, timeout=5)
+
+    @staticmethod
+    def _admin_token():
+        return requests.post(f"{ADMIN_URL}/login", json={
+            "username": "admin", "password": "Admin#2026",
+            "otp": current_totp(USERS["admin"]["totp_secret"]),
+        }, verify=CA_CERT_PATH, timeout=5).json()["token"]
+
+    def test_portal_login_wrong_password_rejected(self):
+        r = self._portal_login("admin", "Wrong#Pass1")
+        self.assertEqual(r.status_code, 401)
+        self.assertEqual(r.json()["error"], "invalid_credentials")
+
+    def test_portal_login_wrong_otp_rejected(self):
+        r = self._portal_login("admin", "Admin#2026", otp="000000")
+        self.assertEqual(r.status_code, 401)
+        self.assertEqual(r.json()["error"], "invalid_otp")
+
+    def test_portal_login_non_admin_role_forbidden(self):
+        r = self._portal_login("alice", "Intern#2026")
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(r.json()["error"], "not_admin")
+
+    def test_portal_login_success_returns_token(self):
+        r = self._portal_login("admin", "Admin#2026")
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertTrue(body["token"])
+        self.assertEqual(body["expires_in"], 900)
+
+    def test_api_requires_session_token(self):
+        r = requests.get(f"{ADMIN_URL}/api/overview", verify=CA_CERT_PATH, timeout=5)
+        self.assertEqual(r.status_code, 401)
+        self.assertEqual(r.json()["error"], "session_required")
+        r = self._portal("GET", "/api/overview", token="garbage-token")
+        self.assertEqual(r.status_code, 401)
+
+    def test_portal_approve_device_enables_attested_login(self):
+        device_id = f"portal-approve-{id(self)}"
+        _, enroll_resp = enroll_only(device_id)
+        self.assertEqual(enroll_resp.status_code, 202)  # pending, as expected
+
+        token = self._admin_token()
+        r = self._portal("POST", "/api/devices/approve",
+                         token=token, json_body={"device_id": device_id})
+        self.assertEqual(r.status_code, 200)
+
+        _, sig = enroll_and_sign(device_id)
+        login_resp = login("bob", "Manager#2026", 95, device_id=device_id,
+                           attestation_signature=sig)
+        self.assertTrue(login_resp.json()["claims"]["attested"])
+
+    def test_portal_revoke_device_sweeps_live_tokens(self):
+        device_id = f"portal-revoke-{id(self)}"
+        _, sig = enroll_and_sign(device_id)
+        login_resp = login("bob", "Manager#2026", 95, device_id=device_id,
+                           attestation_signature=sig)
+        access_token = login_resp.json()["access_token"]
+        self.assertEqual(access("docs-app", access_token).status_code, 200)
+
+        token = self._admin_token()
+        r = self._portal("POST", "/api/devices/revoke", token=token,
+                         json_body={"device_id": device_id, "reason": "test_revoke"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["swept_tokens"], 1)
+
+        resp = access("docs-app", access_token)
+        self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp.json()["error"], "token_revoked")
+
+    def test_portal_revoke_session_by_jti_and_username(self):
+        # By jti.
+        login_resp = login("alice", "Intern#2026", 90)
+        jti = login_resp.json()["claims"]["jti"]
+        access_token = login_resp.json()["access_token"]
+        token = self._admin_token()
+        r = self._portal("POST", "/api/sessions/revoke", token=token,
+                         json_body={"jti": jti})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(access("docs-app", access_token).status_code, 401)
+
+        # By username ("log out everywhere" -- partial GAP-15).
+        fresh = login("alice", "Intern#2026", 90)
+        fresh_token = fresh.json()["access_token"]
+        r = self._portal("POST", "/api/sessions/revoke", token=token,
+                         json_body={"username": "alice"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(access("docs-app", fresh_token).status_code, 401)
+
+    def test_portal_policies_list_and_reload(self):
+        token = self._admin_token()
+        r = self._portal("GET", "/api/policies", token=token)
+        self.assertEqual(r.status_code, 200)
+        policies = r.json()["policies"]
+        self.assertIn("docs-app", policies)
+        self.assertIn("finance-app", policies)
+
+        # Mutate the policy file on disk, reload through the PORTAL process,
+        # confirm its view changed -- then restore everything. Binary mode
+        # both ways (a text-mode str written to a "wb" handle raises, and a
+        # truncated policy file blocks every service's preflight); the
+        # mutation goes through a temp file + os.replace so a crash can
+        # never leave a half-written policy on disk.
+        policy_path = os.path.join(PROJECT_ROOT, "pdp", "policies.json")
+        tmp_path = policy_path + ".portal_test"
+        with open(policy_path, "rb") as f:
+            original_bytes = f.read()
+        original = json.loads(original_bytes)
+        try:
+            mutated = json.loads(original_bytes)
+            mutated["resources"]["docs-app"]["min_device_trust"] = 999
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(mutated, f)
+            os.replace(tmp_path, policy_path)
+            r = self._portal("POST", "/api/policies/reload", token=token)
+            self.assertEqual(r.status_code, 200)
+            r = self._portal("GET", "/api/policies", token=token)
+            self.assertEqual(r.json()["policies"]["docs-app"]["min_device_trust"], 999)
+        finally:
+            with open(policy_path, "wb") as f:
+                f.write(original_bytes)
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+            self._portal("POST", "/api/policies/reload", token=token)  # portal back to baseline
+        r = self._portal("GET", "/api/policies", token=token)
+        self.assertEqual(r.json()["policies"]["docs-app"]["min_device_trust"],
+                         original["resources"]["docs-app"]["min_device_trust"])
+
+    def test_portal_metrics_json_and_prometheus_text(self):
+        token = self._admin_token()
+        r = self._portal("GET", "/api/metrics", token=token)
+        self.assertEqual(r.status_code, 200)
+        snap = r.json()["metrics"]
+        for key in ("counts", "devices", "issued_tokens", "revocations",
+                    "access_attempts", "window_seconds"):
+            self.assertIn(key, snap)
+
+        r = requests.get(f"{ADMIN_URL}/metrics", verify=CA_CERT_PATH, timeout=5)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("text/plain", r.headers.get("Content-Type", ""))
+        text = r.text
+        self.assertIn("# HELP pyztna_events_total", text)
+        self.assertIn("# TYPE pyztna_devices gauge", text)
+        self.assertIn("pyztna_devices_total ", text)
+
+    def test_portal_audit_tail_limit(self):
+        token = self._admin_token()
+        r = self._portal("GET", "/api/audit?limit=3", token=token)
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertEqual(body["count"], 3)
+        events = body["events"]
+        self.assertEqual(events[0].get("event"), "admin_action",
+                         "newest event is this test's own admin action")
+        stamps = [e.get("timestamp", 0) for e in events]
+        self.assertEqual(stamps, sorted(stamps, reverse=True), "newest first")
+
+    def test_alerts_warning_on_failure_storm_and_clear(self):
+        username = f"alerttest-{id(self)}"
+        # Drive 5 failed IdP logins (6th triggers the lockout + a 429 with
+        # an account_locked audit event). Disposable username so no shared
+        # account is harmed.
+        for _ in range(5):
+            self.assertEqual(login(username, "Wrong#Pass", 90, otp="000000").status_code, 401)
+        self.assertEqual(login(username, "Wrong#Pass", 90, otp="000000").status_code, 429)
+
+        # Clear any pre-existing open alerts so cooldown dedup cannot mask
+        # this test's own alert.
+        from common.storage import get_backend
+        get_backend().replace_namespace("alerts", {})
+
+        token = self._admin_token()
+        r = self._portal("GET", "/api/alerts", token=token)
+        self.assertEqual(r.status_code, 200)
+        alerts = r.json()["alerts"]
+        self.assertTrue(
+            any(a.get("rule") == "login_failure_storm" and a.get("subject") == username
+                for a in alerts),
+            f"expected a login_failure_storm alert for {username}, got: {alerts}")
+
+        r = self._portal("POST", "/api/alerts/clear", token=token)
+        self.assertEqual(r.status_code, 200)
+        r = self._portal("GET", "/api/alerts", token=token)
+        self.assertEqual(r.json()["alerts"], [])
 
 
 if __name__ == "__main__":

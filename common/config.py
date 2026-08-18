@@ -41,6 +41,36 @@ FINANCE_APP_HOST = os.environ.get("ZTNA_FINANCE_APP_HOST", "127.0.0.1")
 FINANCE_APP_PORT = int(os.environ.get("ZTNA_FINANCE_APP_PORT", "9102"))
 FINANCE_APP_BIND_HOST = os.environ.get("ZTNA_FINANCE_APP_BIND_HOST", FINANCE_APP_HOST)
 
+# --- Admin portal (Phase 2: GAP-04/05/06) ---
+# Loopback-bound by default like the protected resources -- it is the
+# management plane, not something to expose casually. For remote admin,
+# set ZTNA_ADMIN_BIND_HOST=0.0.0.0 AND put it behind a reverse proxy
+# (deploy/README.md); /metrics is deliberately unauthenticated, so keep
+# it loopback-only or proxy-restricted.
+ADMIN_HOST = os.environ.get("ZTNA_ADMIN_HOST", "127.0.0.1")
+ADMIN_PORT = int(os.environ.get("ZTNA_ADMIN_PORT", "9103"))
+ADMIN_BIND_HOST = os.environ.get("ZTNA_ADMIN_BIND_HOST", ADMIN_HOST)
+
+# Portal sessions are random bearer tokens stored server-side (namespace
+# "admin_sessions"), so they are revocable and carry no gateway interplay.
+ADMIN_SESSION_TTL = int(os.environ.get("ZTNA_ADMIN_SESSION_TTL", "900"))
+
+# Metrics/alerts are DERIVED from the audit log + shared state backend in
+# the admin process -- no per-request hooks anywhere. Windowed counters
+# look back this far (seconds).
+METRICS_WINDOW_SECONDS = int(os.environ.get("ZTNA_METRICS_WINDOW_SECONDS", "300"))
+
+# Alert evaluation: background thread interval in the admin service
+# (0 disables the thread; /api/alerts still evaluates on demand).
+ALERT_INTERVAL = int(os.environ.get("ZTNA_ALERT_INTERVAL", "30"))
+# An identical open alert (same rule + subject) is not re-raised within
+# this many seconds of the previous one.
+ALERT_COOLDOWN_SECONDS = int(os.environ.get("ZTNA_ALERT_COOLDOWN_SECONDS", "120"))
+ACCESS_DENY_SPIKE_THRESHOLD = int(os.environ.get("ZTNA_ACCESS_DENY_SPIKE_THRESHOLD", "10"))
+ACCESS_DENY_RATE_MIN_ATTEMPTS = int(os.environ.get("ZTNA_ACCESS_DENY_RATE_MIN_ATTEMPTS", "5"))
+ACCESS_DENY_RATE_MAX = float(os.environ.get("ZTNA_ACCESS_DENY_RATE_MAX", "0.5"))
+ATTESTATION_DENY_THRESHOLD = int(os.environ.get("ZTNA_ATTESTATION_DENY_THRESHOLD", "3"))
+
 # Additional SubjectAltName entries to place on issued certificates, as a
 # comma-separated list of hostnames and/or IP addresses. Required in a
 # multi-host deployment: a certificate that only carries "localhost" and
