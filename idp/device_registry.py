@@ -365,7 +365,12 @@ def check_challenge(device_id: str, nonce_b64: str) -> bool:
 
     Returns False for every failure mode, logging which one.
     """
+<<<<<<< HEAD
     challenge = _peek_challenge(device_id)
+=======
+    with _lock:
+        challenge = _CHALLENGES.get(device_id)
+>>>>>>> origin/main
 
     if challenge is None:
         obs.info("idp", "challenge_check_failed", device_id=device_id,

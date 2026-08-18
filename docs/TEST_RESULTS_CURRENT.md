@@ -1,4 +1,8 @@
+<<<<<<< HEAD
 # Captured Test Run -- Current (post redis-backend pass)
+=======
+# Captured Test Run -- Current (post device-trust pass)
+>>>>>>> origin/main
 
 Command: `python -m unittest tests.test_ztna -v`
 Environment: Python 3.14.3 (venv), all 4 services started as real subprocesses on loopback.
@@ -12,11 +16,16 @@ bug/gap report was comparing a stale written-down count against a live run
 and, understandably, calling the mismatch a bug).
 
 ```
+<<<<<<< HEAD
 Ran 86 tests in 150.675s
+=======
+Ran 73 tests in 150.721s
+>>>>>>> origin/main
 
 OK
 ```
 
+<<<<<<< HEAD
 86/86 passing, 0 failed, with `ZTNA_REDIS_URL=redis://127.0.0.1:6379/0`
 against a live redis 7 container -- `TestRedisBackend` (8 tests)
 included. The same run WITHOUT the env var reports
@@ -30,6 +39,13 @@ call (`verify=CA_CERT_PATH` instead of `verify=False` -- see BUG-02 in
 the bug/gap report), so the `InsecureRequestWarning` that used to
 appear in test output is gone too.
 
+=======
+73/73 passing, 0 failed. This run has certificate verification turned on
+for every test HTTP call (`verify=CA_CERT_PATH` instead of
+`verify=False` -- see BUG-02 in the bug/gap report), so the
+`InsecureRequestWarning` that used to appear in test output is gone too.
+
+>>>>>>> origin/main
 Count history: 52 -> 57 was the bug/gap-report pass
 (`docs/BUG_GAP_ROADMAP.md`); 57 -> 73 is the device-trust pass
 (`docs/HARDENING.md` "Measured-boot attestation and signed posture
@@ -42,6 +58,7 @@ real SHA-256 digests on this machine's TPM 2.0, and the full `--demo`
 agent flow reports `boot_integrity=verified, posture_verified=True` and
 reaches finance-app (see the changelog entry).
 
+<<<<<<< HEAD
 73 -> 78 is the multi-instance/HA pass (`docs/HARDENING.md`
 "Multi-instance / HA pass"): `TestMultiInstance`, 5 tests, which spins
 up a SECOND IdP pair and Gateway pair (ports 9010/9011/9210/9211) over
@@ -58,6 +75,8 @@ deliberate fail-closed behavior against a dead port. Gated on
 `ZTNA_REDIS_URL` (skip reason names `docker compose -f
 docker-compose.redis-test.yml up -d`).
 
+=======
+>>>>>>> origin/main
 One assertion is deliberately host-agnostic:
 `test_login_token_carries_hardware_backed_claim` checks that
 `hardware_backed` is present and boolean, not which value it has -- this

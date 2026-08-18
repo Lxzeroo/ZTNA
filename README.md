@@ -37,7 +37,11 @@ Built to accompany a report on implementing ZTNA on a Windows network, following
 | Live monitoring + alerting | Metrics derived from the audit log + shared state (zero request-path overhead), served as JSON and Prometheus text (`/metrics`); heuristic alerts (credential stuffing, denial spikes, device-tampering signals, backend outages) on a background thread | `common/metrics.py`, `common/alerts.py`; `TestAdminPortal` |
 | Ops hygiene | `/health` + `/ready` endpoints, graceful shutdown/drain, config preflight validation before binding a port, structured JSON logs with request-id correlation, audit-log backup/restore with a manifest | `common/preflight.py`, `common/obs.py`, `tools/backup_audit_log.py` |
 | Repo hygiene / CI | MIT license; GitHub Actions running the suite on Windows + Linux across Python 3.10/3.12, dependency CVE scanning, and a guard against committing key material again (motivated by a real past leak, now inert since the CA was regenerated) | `.github/workflows/ci.yml`, `tools/check_no_secrets.py` |
+<<<<<<< HEAD
 | Automated proof | **98** integration tests exercising all services end-to-end over real HTTPS (including two-IdP/two-Gateway multi-instance runs and the admin portal); 8 Redis-backend tests run when `ZTNA_REDIS_URL` points at a live server (CI does) | `tests/test_ztna.py`; `docs/TEST_RESULTS_CURRENT.md` |
+=======
+| Automated proof | **73** integration tests exercising all four services end-to-end over real HTTPS | `tests/test_ztna.py`; `docs/TEST_RESULTS_CURRENT.md` |
+>>>>>>> origin/main
 
 ## Known limitations — current, code-verified state
 
@@ -67,10 +71,15 @@ resources/  Two protected backends (docs-app: low sensitivity,
             finance-app: high sensitivity), mTLS-only
 agent/      Client agent: device posture check (Windows/macOS/Linux) +
             device attestation + login + resource access, incl. --watch
+<<<<<<< HEAD
 tests/      Integration test suite (spins up all 5 services for real,
             98 tests, incl. a two-IdP/two-Gateway multi-instance fixture,
             the admin portal, and 8 redis-backend tests gated on
             ZTNA_REDIS_URL)
+=======
+tests/      Integration test suite (spins up all 4 services for real,
+            73 tests)
+>>>>>>> origin/main
 dashboard/  Generates a self-contained HTML audit dashboard
 admin/      Web admin portal (devices, sessions, policies, audit,
             alerts) + live metrics (JSON + Prometheus) -- Phase 2
