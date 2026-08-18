@@ -54,7 +54,6 @@ CHECKS = [
     ("pdp/policy_engine.py", "require_signed_posture", "PDP enforces signed-posture policy"),
     ("common/jwt_utils.py", "boot_integrity", "Tokens carry the boot_integrity claim"),
     ("common/jwt_utils.py", "posture_verified", "Tokens carry the posture_verified claim"),
-<<<<<<< HEAD
     # --- multi-instance / HA pass (docs/HARDENING.md items 13-14) ---
     ("common/storage.py", "class SqliteBackend", "SQLite shared-state backend present"),
     ("common/storage.py", "atomic_update", "Atomic read-modify-write primitive present"),
@@ -74,8 +73,6 @@ CHECKS = [
     ("common/metrics.py", "render_prometheus", "Prometheus text renderer present"),
     ("common/alerts.py", "evaluate_alerts", "Alert rule evaluator present"),
     ("pdp/policy_engine.py", "list_resources", "Policy resource inventory exposed"),
-=======
->>>>>>> origin/main
 ]
 
 REQUIRED_FILES = [
@@ -93,15 +90,12 @@ REQUIRED_FILES = [
     "LICENSE", ".github/workflows/ci.yml",
     # device-trust pass
     "common/tpm_quote.py", "common/signed_posture.py",
-<<<<<<< HEAD
     # multi-instance / HA pass
     "common/audit_merge.py",
     # redis state backend pass (GAP-07)
     "docker-compose.redis-test.yml",
     # admin portal / metrics / alerts pass (GAP-04/05/06)
     "admin/admin_server.py", "common/metrics.py", "common/alerts.py",
-=======
->>>>>>> origin/main
 ]
 
 # Markers that must be ABSENT -- these indicate a stale pre-hardening file.
@@ -145,13 +139,9 @@ def main():
         sys.exit(1)
 
     print(f"OK -- all {total} checks passed. This is a complete, correctly-wired v2.1.1 tree.")
-<<<<<<< HEAD
     print("\nNext: python -m unittest tests.test_ztna -v      "
           "(expect 98 tests -- 8 Redis-backend tests skip unless "
           "ZTNA_REDIS_URL points at a live server, OK)")
-=======
-    print("\nNext: python -m unittest tests.test_ztna -v      (expect 73 tests, OK)")
->>>>>>> origin/main
     sys.exit(0)
 
 

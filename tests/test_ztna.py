@@ -1519,7 +1519,6 @@ class TestSignedPosture(unittest.TestCase):
             pe._policy_cache = original
 
 
-<<<<<<< HEAD
 class TestMultiInstance(unittest.TestCase):
     """HA pass (docs/HARDENING.md items 13-14): two IdP instances and two
     Gateway instances over ONE shared SQLite state database, with
@@ -2045,7 +2044,5 @@ class TestAdminPortal(unittest.TestCase):
         self.assertEqual(r.json()["alerts"], [])
 
 
-=======
->>>>>>> origin/main
 if __name__ == "__main__":
     unittest.main(verbosity=2)
