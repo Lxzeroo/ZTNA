@@ -1,0 +1,48 @@
+{% extends "controlplane/base.html" %}
+{% block content %}
+<h1>Security Event Simulation</h1>
+<div class="sub">Every simulation below exercises REAL code paths (common.rate_limiter,
+common.risk_engine, pdp.policy_engine.evaluate, common.revocation) against IN-PROCESS state,
+targeting only this project's demo accounts ({{ demo_users|join:", " }}). No network attack
+traffic, no real accounts. See common/security_simulation.py's docstring.</div>
+
+{% for c in catalog %}
+<div class="panel">
+  <strong>{{ c.label }}</strong>
+  <div class="sub" style="display:block;margin:4px 0 10px">{{ c.description }}</div>
+  <form method="post" action="{% url 'simulation_run' c.key %}" style="display:flex;gap:14px;flex-wrap:wrap;align-items:end">
+    {% csrf_token %}
+    {% if "username" in c.params %}<div><label>Username</label>
+      <select name="username">{% for u in demo_users %}<option value="{{ u }}">{{ u }}</option>{% endfor %}</select></div>{% endif %}
+    {% if "device_id" in c.params %}<div><label>Device ID</label><input type="text" name="device_id" value="sim-device-01"></div>{% endif %}
+    {% if "resource_name" in c.params %}<div><label>Resource</label>
+      <select name="resource_name"><option value="docs-app">docs-app</option><option value="finance-app">finance-app</option></select></div>{% endif %}
+    {% if "network_type" in c.params %}<div><label>Network type</label>
+      <select name="network_type"><option value="wifi_public">wifi_public</option><option value="lan">lan</option>
+      <option value="cellular">cellular</option><option value="tor_or_proxy">tor_or_proxy</option></select></div>{% endif %}
+    {% if "device_trust_score" in c.params %}<div><label>Device trust score</label><input type="number" name="device_trust_score" value="20" style="width:70px"></div>{% endif %}
+    {% if "attempts" in c.params %}<div><label>Attempts</label><input type="number" name="attempts" value="6" style="width:70px"></div>{% endif %}
+    {% if "request_count" in c.params %}<div><label>Request count</label><input type="number" name="request_count" value="25" style="width:70px"></div>{% endif %}
+    <button type="submit">Run simulation</button>
+  </form>
+</div>
+{% endfor %}
+
+<h1 style="margin-top:26px">Recent runs</h1>
+<table>
+<tr><th>Started</th><th>Kind</th><th>Target</th><th>Status</th><th>Response</th></tr>
+{% for run in runs %}
+<tr>
+  <td>{{ run.started_at }}</td>
+  <td>{{ run.kind }}</td>
+  <td>{{ run.target_username }} {{ run.target_device_id }} {{ run.target_resource }}</td>
+  <td>
+    {% if run.status == "completed" %}<span class="badge b-good">completed</span>
+    {% elif run.status == "failed" %}<span class="badge b-bad">failed: {{ run.error }}</span>
+    {% else %}<span class="badge b-warn">{{ run.status }}</span>{% endif %}
+  </td>
+  <td>{{ run.response }}</td>
+</tr>
+{% empty %}<tr><td colspan="5" class="sub">No simulations run yet.</td></tr>{% endfor %}
+</table>
+{% endblock %}

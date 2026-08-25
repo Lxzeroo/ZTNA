@@ -1,0 +1,35 @@
+{% extends "controlplane/base.html" %}
+{% block content %}
+<h1>Activity / Audit Log</h1>
+<div class="sub">Reads common/audit_log.py's hash-chained log directly -- the same trail the Gateway,
+IdP, and admin/admin_server.py write to. Showing the most recent 300{% if selected %} (filtered){% endif %}.</div>
+
+<form method="get" class="panel">
+  <label style="display:inline">Event type</label>
+  <select name="event" onchange="this.form.submit()">
+    <option value="">all</option>
+    {% for t in event_types %}<option value="{{ t }}" {% if t == selected %}selected{% endif %}>{{ t }}</option>{% endfor %}
+  </select>
+</form>
+
+<table>
+<tr><th>Time</th><th>Event</th><th>Decision</th><th>User</th><th>Device</th><th>Resource</th><th>Risk</th><th>Reason</th></tr>
+{% for e in events %}
+<tr>
+  <td class="mono">{{ e.timestamp_iso|default:e.timestamp }}</td>
+  <td>{{ e.event }}</td>
+  <td>
+    {% if e.decision == "allow" %}<span class="badge b-good">allow</span>
+    {% elif e.decision == "deny" %}<span class="badge b-bad">deny</span>
+    {% elif e.decision == "error" %}<span class="badge b-crit">error</span>
+    {% else %}<span class="badge b-muted">{{ e.decision|default:"–" }}</span>{% endif %}
+  </td>
+  <td>{{ e.username|default:"–" }}</td>
+  <td class="mono">{{ e.device_id|default:"–"|truncatechars:20 }}</td>
+  <td>{{ e.resource|default:"–" }}</td>
+  <td>{% if e.risk_score is not None %}{{ e.risk_score }} ({{ e.risk_level }}){% endif %}</td>
+  <td class="sub" style="display:inline">{{ e.reason|default:"" }}</td>
+</tr>
+{% empty %}<tr><td colspan="8" class="sub">No events yet.</td></tr>{% endfor %}
+</table>
+{% endblock %}

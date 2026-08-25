@@ -1,5 +1,75 @@
 # Changelog / Bug Fix Log
 
+## Context-aware control plane pass -- see docs/CONTROL_PLANE.md
+
+Adds the risk/network dimension the PDP never had, and a Django
+management surface to operate it, layered on the existing stdlib core
+rather than replacing any of it. Test count 117 -> 139 (98 -> 117 in
+`test_ztna.py` alone, +22 new in `tests/test_control_plane.py`).
+
+**New**
+
+- Network context (`common/network_context.py`): client self-reported
+  network type, classified into a risk contribution, with bounded
+  history for the timeline view.
+- Composite risk scoring (`common/risk_engine.py`): explainable 0-100
+  score from device trust + network context + recent auth failures +
+  resource sensitivity. `pdp/policy_engine.evaluate()` gained an
+  optional, backward-compatible `risk_score` param and a
+  `max_risk_score` policy field.
+- Continuous verification: the Gateway now computes risk on every
+  request and auto-revokes on CRITICAL (`AUTO_REVOKE_ON_CRITICAL_RISK`);
+  `common/continuous_verifier.py` adds an opt-in periodic sweep that
+  catches problems between requests, not just on the next one.
+- `common/session_view.py`: a read-friendly join over `token_store` +
+  `revocation` + `audit_log` for the Sessions page -- no new session
+  table, revocation still goes through `common.revocation.revoke()`.
+- `common/security_simulation.py`: three safe, internal-only
+  simulations against the project's own demo accounts, demonstrating
+  detection -> response without any real network traffic.
+- `agent/network_detector.py`: best-effort local network-type
+  heuristic, wired into `agent/client_agent.py`'s existing request flow.
+- Django control plane (`controlplane_site/`, `controlplane/`,
+  `manage.py`): dashboard, devices, sessions, network, risk,
+  activity/audit, policy editing, security simulations, config -- reads
+  and writes the *same* shared backend (`common/storage.py`) the rest of
+  the project uses; the only new persisted table
+  (`SecurityEventSimulation`) is genuinely new data with no other home.
+  Runs alongside the existing `admin/admin_server.py` portal, not in
+  place of it.
+
+**Fixed (found by this pass's own tests)**
+
+- Cross-process policy reload: `reload_policies()` only ever updated the
+  *calling* process's cache, so both `admin/admin_server.py`'s reload
+  button and the new Django policy editor updated a cache the live
+  Gateway process never read. Fixed with a cheap mtime check
+  (`pdp.policy_engine._reload_if_file_changed()`) at the top of
+  `evaluate()`/`describe_policy()`/`list_resources()` -- whichever
+  process is actually enforcing policy now notices a file change made by
+  any other process and reloads on its next call.
+- Two existing tests (`TestBootIntegrity.test_pdp_boot_integrity_denials`,
+  and the risk-threshold test added in this pass) mutated
+  `pdp.policy_engine._policy_cache` directly in-process as a shortcut --
+  which the mtime-check fix above would otherwise silently clobber mid-test.
+  Both now go through the real file + `reload_policies()`, which is also
+  simply a more accurate test of how a policy change is actually applied.
+- `tests/test_control_plane.py`'s in-memory storage-backend swap was
+  originally module-level, which leaked into `tests/test_ztna.py`'s
+  in-process helpers (`approve()` et al.) when both suites run together
+  via `python -m unittest discover`, breaking their assumption of a
+  shared file-backed store with the live IdP/Gateway subprocesses.
+  Rescoped to `setUpModule`/`tearDownModule`.
+
+**Verified:** `python -m unittest tests.test_ztna` (117/117, +8 skipped),
+`python -m unittest tests.test_control_plane` (22/22),
+`python -m unittest discover -s tests` (139/139) -- all clean, twice, for
+determinism. Django control plane smoke-tested end to end against real
+IdP/Gateway/resource processes: login, device approval, allow/deny
+decisions with real risk scores, session revocation, continuous-
+verification sweep, and policy edits, all confirmed via live HTTP calls
+and audit-log inspection.
+
 ## Production-readiness pass -- see docs/PRODUCTION_READINESS.md
 
 Ten gaps addressed, in three groups. Test count 28 -> 52.

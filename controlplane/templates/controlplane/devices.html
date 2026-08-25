@@ -1,0 +1,40 @@
+{% extends "controlplane/base.html" %}
+{% block content %}
+<h1>Devices</h1>
+<div class="sub">Enrollment + approval status from idp/device_registry.py, enriched with last-seen network context.</div>
+<table>
+<tr><th>Device ID</th><th>Status</th><th>Trust state</th><th>HW-backed</th><th>Current user</th>
+<th>Network type</th><th>Current IP</th><th>Last seen</th><th>Actions</th></tr>
+{% for d in devices %}
+<tr>
+  <td class="mono">{{ d.device_id }}</td>
+  <td>
+    {% if d.status == "approved" %}<span class="badge b-good">approved</span>
+    {% elif d.status == "pending" %}<span class="badge b-warn">pending</span>
+    {% elif d.status == "revoked" %}<span class="badge b-bad">revoked</span>
+    {% else %}<span class="badge b-muted">{{ d.status }}</span>{% endif %}
+  </td>
+  <td>{{ d.trust_state }}</td>
+  <td>{{ d.hardware_backed|yesno:"yes,no" }}</td>
+  <td>{{ d.current_user|default:"–" }}</td>
+  <td>{{ d.network_type|default:"–" }}</td>
+  <td class="mono">{{ d.current_ip|default:"–" }}</td>
+  <td>{{ d.last_seen|default:"–" }}</td>
+  <td>
+    {% if d.status == "pending" %}
+    <form class="inline" method="post" action="{% url 'device_action' d.device_id %}">
+      {% csrf_token %}<input type="hidden" name="action" value="approve">
+      <button type="submit">Approve</button>
+    </form>
+    {% endif %}
+    {% if d.status != "revoked" %}
+    <form class="inline" method="post" action="{% url 'device_action' d.device_id %}">
+      {% csrf_token %}<input type="hidden" name="action" value="revoke">
+      <button type="submit" class="danger">Revoke</button>
+    </form>
+    {% endif %}
+  </td>
+</tr>
+{% empty %}<tr><td colspan="9" class="sub">No devices enrolled yet.</td></tr>{% endfor %}
+</table>
+{% endblock %}

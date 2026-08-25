@@ -8,6 +8,7 @@ committed -- see docs/HARDENING.md for what changed here versus the
 original design (shared HS256 secret -> RS256 keypair, single self-signed
 cert -> internal CA + mTLS, etc.).
 """
+import json
 import os
 
 # --- Network ---
@@ -285,3 +286,60 @@ CORRELATION_HEADER = "X-Request-Id"
 # How long to let in-flight requests finish after SIGTERM before forcing the
 # listener closed. Must be shorter than the orchestrator's kill timeout.
 SHUTDOWN_GRACE_SECONDS = int(os.environ.get("ZTNA_SHUTDOWN_GRACE_SECONDS", "10"))
+
+# --- Context-aware access / risk engine (control-plane revision) ---
+# Everything below backs the new Django control plane (controlplane/) and
+# the risk-aware continuous verification added to the Gateway. Honesty
+# note matching the rest of this file's pattern: NETWORK_TYPE is CLIENT
+# self-reported (agent/network_detector.py), exactly like the original
+# device_trust_score was before device_registry.py added cryptographic
+# attestation -- it is a signal to weight, not a verified fact. Nothing
+# here claims otherwise.
+
+# Per-network-type risk CONTRIBUTION (0-100 points added to the composite
+# score; higher = riskier). "unknown" covers detection failures and any
+# type not listed here. Override via ZTNA_NETWORK_RISK_JSON, a JSON object
+# merged over these defaults, e.g. '{"public_wifi": 45}'.
+NETWORK_TYPE_RISK = {
+    "lan": 0,
+    "vpn": 5,
+    "wifi_trusted": 10,
+    "wifi_home": 15,
+    "cellular": 25,
+    "wifi_public": 40,
+    "tor_or_proxy": 60,
+    "unknown": 30,
+}
+_network_risk_override = os.environ.get("ZTNA_NETWORK_RISK_JSON")
+if _network_risk_override:
+    try:
+        NETWORK_TYPE_RISK.update(json.loads(_network_risk_override))
+    except (ValueError, TypeError) as _e:
+        print(f"[config] WARNING: ZTNA_NETWORK_RISK_JSON ignored (invalid JSON): {_e}")
+
+# Composite risk score bands (0-100). >= HIGH is treated as high risk by
+# the dashboard; >= CRITICAL triggers automatic session revocation in the
+# Gateway's continuous verification step (see gateway/gateway_server.py).
+RISK_LEVEL_MEDIUM = int(os.environ.get("ZTNA_RISK_LEVEL_MEDIUM", "31"))
+RISK_LEVEL_HIGH = int(os.environ.get("ZTNA_RISK_LEVEL_HIGH", "61"))
+RISK_LEVEL_CRITICAL = int(os.environ.get("ZTNA_RISK_LEVEL_CRITICAL", "85"))
+
+# Continuous verification: auto-revoke a token the instant its computed
+# risk score reaches RISK_LEVEL_CRITICAL on any request. Off switch kept
+# for the same reason every other *_ENABLED flag in this file exists --
+# a demo/CI host may want to observe scoring without sessions dying.
+AUTO_REVOKE_ON_CRITICAL_RISK = os.environ.get(
+    "ZTNA_AUTO_REVOKE_ON_CRITICAL_RISK", "1") not in ("0", "false", "False")
+
+# Namespaces (common/storage.py) the new modules use, listed here for the
+# same reason revocation.NAMESPACE etc. are constants: one place to see
+# every namespace this project touches.
+NETWORK_CONTEXT_NAMESPACE = "network_context"
+NETWORK_CONTEXT_HISTORY_NAMESPACE = "network_context_history"
+NETWORK_CONTEXT_HISTORY_MAX = int(os.environ.get("ZTNA_NETWORK_CONTEXT_HISTORY_MAX", "50"))
+RISK_ASSESSMENT_HISTORY_NAMESPACE = "risk_assessment_history"
+RISK_ASSESSMENT_HISTORY_MAX = int(os.environ.get("ZTNA_RISK_ASSESSMENT_HISTORY_MAX", "50"))
+
+# --- Django control plane ---
+CONTROLPLANE_HOST = os.environ.get("ZTNA_CONTROLPLANE_HOST", "127.0.0.1")
+CONTROLPLANE_PORT = int(os.environ.get("ZTNA_CONTROLPLANE_PORT", "9300"))

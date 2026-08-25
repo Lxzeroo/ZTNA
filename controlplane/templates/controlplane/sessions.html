@@ -1,0 +1,45 @@
+{% extends "controlplane/base.html" %}
+{% block content %}
+<h1>Sessions</h1>
+<div class="sub">Every non-expired issued token (common/token_store.py), joined with its most recent
+access decision. Revoking here calls common/revocation.py directly -- enforced by the Gateway
+on that token's very next request.</div>
+
+<div class="panel">
+  <form method="post" action="{% url 'session_revoke_user' %}" class="inline">
+    {% csrf_token %}
+    <label style="display:inline">Revoke ALL sessions for user</label>
+    <input type="text" name="username" placeholder="e.g. bob" required>
+    <button type="submit" class="danger">Revoke all</button>
+  </form>
+</div>
+
+<table>
+<tr><th>User</th><th>Device</th><th>Expires in</th><th>Status</th><th>Last resource</th>
+<th>Last decision</th><th>Device trust</th><th>Network</th><th></th></tr>
+{% for s in sessions %}
+<tr>
+  <td>{{ s.username|default:"–" }}</td>
+  <td class="mono">{{ s.device_id|default:"–"|truncatechars:24 }}</td>
+  <td>{{ s.seconds_remaining }}s</td>
+  <td>{% if s.revoked %}<span class="badge b-bad">revoked</span>{% else %}<span class="badge b-good">active</span>{% endif %}</td>
+  <td>{{ s.last_resource|default:"–" }}</td>
+  <td>
+    {% if s.last_decision == "allow" %}<span class="badge b-good">allow</span>
+    {% elif s.last_decision == "deny" %}<span class="badge b-bad">deny</span>
+    {% else %}<span class="badge b-muted">–</span>{% endif %}
+    <span class="sub" style="display:inline">{{ s.last_reason|default:"" }}</span>
+  </td>
+  <td>{{ s.device_trust_state }}</td>
+  <td>{{ s.network_type|default:"–" }}</td>
+  <td>
+    {% if not s.revoked %}
+    <form class="inline" method="post" action="{% url 'session_revoke' s.jti %}">
+      {% csrf_token %}<button type="submit" class="danger">Revoke</button>
+    </form>
+    {% endif %}
+  </td>
+</tr>
+{% empty %}<tr><td colspan="9" class="sub">No active sessions.</td></tr>{% endfor %}
+</table>
+{% endblock %}

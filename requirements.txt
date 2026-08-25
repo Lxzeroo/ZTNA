@@ -15,3 +15,11 @@ cryptography==43.*  # RSA keypairs for JWT signing + internal CA + device attest
 # does NOT need this package). Not installed by default to keep the
 # core project dependency-minimal.
 # ldap3==2.9.*
+
+# Control-plane pass (see docs/CONTROL_PLANE.md): the ONE deliberate
+# exception to "everything else is hand-rolled" stdlib-only above. The
+# Django management/control-plane GUI (controlplane_site/, controlplane/)
+# needs it; nothing under idp/, gateway/, pdp/, resources/, or common/
+# imports it, and every one of those services still runs with zero new
+# dependencies if you never start the control plane.
+Django==5.*

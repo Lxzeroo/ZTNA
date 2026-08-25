@@ -1,0 +1,24 @@
+{% extends "controlplane/base.html" %}
+{% block content %}
+<h1>Risk</h1>
+<div class="sub">Latest composite risk assessment per subject (common/risk_engine.py). Each score is
+a sum of explainable factors -- see the "reason" column, not an opaque model output.</div>
+<table>
+<tr><th>Subject</th><th>Resource</th><th>Score</th><th>Level</th><th>Reason</th><th>Assessed at</th></tr>
+{% for a in assessments %}
+<tr>
+  <td>{{ a.username|default:a.device_id|default:"–" }}</td>
+  <td>{{ a.resource|default:"–" }}</td>
+  <td><strong>{{ a.score }}</strong></td>
+  <td>
+    {% if a.level == "low" %}<span class="badge b-good">low</span>
+    {% elif a.level == "medium" %}<span class="badge b-warn">medium</span>
+    {% elif a.level == "high" %}<span class="badge b-bad">high</span>
+    {% else %}<span class="badge b-crit">critical</span>{% endif %}
+  </td>
+  <td class="sub" style="display:inline">{{ a.reason }}</td>
+  <td>{{ a.assessed_at }}</td>
+</tr>
+{% empty %}<tr><td colspan="6" class="sub">No risk assessments yet -- an access attempt or a security simulation will produce one.</td></tr>{% endfor %}
+</table>
+{% endblock %}

@@ -1,0 +1,35 @@
+{% extends "controlplane/base.html" %}
+{% block content %}
+<h1>Access Policies</h1>
+<div class="sub">Reads/writes pdp/policies.json -- the SAME file pdp/policy_engine.py loads, merged over
+common.config.RESOURCES. Saving here calls reload_policies(), applying instantly with no Gateway restart.</div>
+
+{% for r in resources %}
+<div class="panel">
+  <strong>{{ r.name }}</strong>
+  <span class="sub" style="display:inline">sensitivity: {{ r.policy.sensitivity|default:"unspecified" }}</span>
+  <form method="post" action="{% url 'policy_update' r.name %}" style="margin-top:10px;display:flex;gap:18px;flex-wrap:wrap;align-items:end">
+    {% csrf_token %}
+    <div>
+      <label>Min role level</label>
+      <input type="number" name="min_role_level" value="{{ r.policy.min_role_level }}" style="width:80px">
+    </div>
+    <div>
+      <label>Min device trust</label>
+      <input type="number" name="min_device_trust" value="{{ r.policy.min_device_trust }}" style="width:80px">
+    </div>
+    <div>
+      <label>Max risk score (blank = unset)</label>
+      <input type="number" name="max_risk_score" value="{{ r.policy.max_risk_score|default_if_none:'' }}" style="width:80px">
+    </div>
+    <div>
+      <label><input type="checkbox" name="require_attestation" {% if r.policy.require_attestation %}checked{% endif %} style="width:auto"> Require attestation</label>
+    </div>
+    <div>
+      <label><input type="checkbox" name="business_hours_only" {% if r.policy.business_hours_only %}checked{% endif %} style="width:auto"> Business hours only</label>
+    </div>
+    <button type="submit">Save</button>
+  </form>
+</div>
+{% empty %}<div class="sub">No resources configured.</div>{% endfor %}
+{% endblock %}

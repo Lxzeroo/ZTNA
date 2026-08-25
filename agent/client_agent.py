@@ -246,12 +246,31 @@ def request_resource(resource: str, token: str):
     return resp.status_code, resp.json()
 
 
+def report_network_context(token: str):
+    """Context-awareness revision: best-effort, non-fatal. A context
+    report failing (network hiccup, older gateway without the route)
+    must never block the access request it's informational for -- callers
+    catch exceptions around this and continue."""
+    from agent.network_detector import detect_network_type
+    ctx = detect_network_type()
+    resp = requests.post(f"{GATEWAY_URL}/context",
+                          headers={"Authorization": f"Bearer {token}"},
+                          json=ctx, verify=_VERIFY, timeout=5)
+    return resp.status_code, ctx
+
+
 def run_once(args):
     password = args.password or getpass.getpass(f"Password for {args.user}: ")
     token = authenticate(args.user, password, args.demo, args.simulate_compromised,
                           use_attestation=not args.no_attestation)
     if token is None:
         return
+    try:
+        _, ctx = report_network_context(token)
+        print(f"[agent] reported network context: {ctx['network_type']} "
+              f"(interface={ctx['interface']}, ip={ctx['ip_address']})")
+    except Exception as e:  # noqa: BLE001 - informational only, see docstring
+        print(f"[agent] network context report skipped: {e}")
     status, payload = request_resource(args.resource, token)
     verdict = "ALLOWED" if status == 200 else "DENIED"
     print(f"[agent] access to '{args.resource}': {verdict} (HTTP {status})")
@@ -275,6 +294,10 @@ def run_watch(args):
             token = authenticate(args.user, password, args.demo, compromised,
                                   use_attestation=not args.no_attestation)
             if token is not None:
+                try:
+                    report_network_context(token)
+                except Exception:  # noqa: BLE001 - informational only
+                    pass
                 status, payload = request_resource(args.resource, token)
                 verdict = "ALLOWED" if status == 200 else "DENIED"
                 print(f"[agent] access to '{args.resource}': {verdict} (HTTP {status}) -> {payload}")

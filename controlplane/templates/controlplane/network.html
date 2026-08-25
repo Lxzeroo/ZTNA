@@ -1,0 +1,24 @@
+{% extends "controlplane/base.html" %}
+{% block content %}
+<h1>Network Context</h1>
+<div class="sub">Client self-reported (agent/network_detector.py), same honesty caveat as the
+original device posture score -- a signal to weight, not a verified fact. See docs/CONTROL_PLANE.md.</div>
+<table>
+<tr><th>Device</th><th>User</th><th>Network type</th><th>Risk contribution</th><th>Interface</th><th>IP</th><th>Reported at</th></tr>
+{% for c in contexts %}
+<tr>
+  <td class="mono">{{ c.device_id|truncatechars:24 }}</td>
+  <td>{{ c.username|default:"–" }}</td>
+  <td>
+    {% if c.network_type == "lan" or c.network_type == "vpn" %}<span class="badge b-good">{{ c.network_type }}</span>
+    {% elif c.network_type == "wifi_public" or c.network_type == "tor_or_proxy" %}<span class="badge b-bad">{{ c.network_type }}</span>
+    {% else %}<span class="badge b-warn">{{ c.network_type }}</span>{% endif %}
+  </td>
+  <td>{{ c.risk_contribution }}</td>
+  <td>{{ c.interface|default:"–" }}</td>
+  <td class="mono">{{ c.ip_address|default:"–" }}</td>
+  <td>{{ c.reported_at }}</td>
+</tr>
+{% empty %}<tr><td colspan="7" class="sub">No network context reported yet -- run the agent (it reports automatically) or a security simulation.</td></tr>{% endfor %}
+</table>
+{% endblock %}

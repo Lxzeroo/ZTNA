@@ -27,3 +27,16 @@ logs/state/
 logs/backups/
 logs/.preflight_probe*
 certs/archive/
+
+# Runtime databases
+*.sqlite3
+*.sqlite
+*.db
+
+# Runtime logs
+logs/*.log
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
