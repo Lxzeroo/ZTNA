@@ -1,0 +1,67 @@
+{% extends "controlplane/base.html" %}
+{% block content %}
+<h1>Dashboard</h1>
+<div class="sub">Live overview, polling <code>/api/overview/</code> every 5s. Context-aware ZTNA control plane.</div>
+
+<div class="cards" id="cards">
+  <div class="card"><div class="n" id="c-sessions">–</div><div class="l">Active sessions</div></div>
+  <div class="card"><div class="n" id="c-revoked">–</div><div class="l">Revoked sessions</div></div>
+  <div class="card"><div class="n" id="c-allows">–</div><div class="l">Recent allows</div></div>
+  <div class="card"><div class="n" id="c-denies">–</div><div class="l">Recent denies</div></div>
+  <div class="card"><div class="n" id="c-devices-approved">–</div><div class="l">Devices approved</div></div>
+  <div class="card"><div class="n" id="c-devices-pending">–</div><div class="l">Devices pending</div></div>
+</div>
+
+<div class="panel">
+  <strong>Recent risk levels</strong> <span class="sub" style="display:inline">(last 200 access events)</span>
+  <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
+    <span class="badge b-good">low: <span id="r-low">–</span></span>
+    <span class="badge b-warn">medium: <span id="r-medium">–</span></span>
+    <span class="badge b-bad">high: <span id="r-high">–</span></span>
+    <span class="badge b-crit">critical: <span id="r-critical">–</span></span>
+  </div>
+</div>
+
+<div class="panel">
+  <strong>Quick actions</strong>
+  <div style="margin-top:10px">
+    <button onclick="runSweep()">Run continuous verification sweep now</button>
+    <span id="sweep-result" class="sub" style="display:inline;margin-left:10px"></span>
+  </div>
+</div>
+
+<script>
+function csrfToken(){
+  const m = document.cookie.match(/csrftoken=([^;]+)/);
+  return m ? m[1] : '';
+}
+async function poll(){
+  try{
+    const r = await fetch('{% url "api_overview" %}');
+    const d = await r.json();
+    document.getElementById('c-sessions').textContent = d.active_sessions;
+    document.getElementById('c-revoked').textContent = d.revoked_sessions;
+    document.getElementById('c-allows').textContent = d.recent_allows;
+    document.getElementById('c-denies').textContent = d.recent_denies;
+    document.getElementById('c-devices-approved').textContent = d.devices.approved;
+    document.getElementById('c-devices-pending').textContent = d.devices.pending;
+    document.getElementById('r-low').textContent = d.risk_levels_recent.low;
+    document.getElementById('r-medium').textContent = d.risk_levels_recent.medium;
+    document.getElementById('r-high').textContent = d.risk_levels_recent.high;
+    document.getElementById('r-critical').textContent = d.risk_levels_recent.critical;
+  }catch(e){ /* transient network hiccup -- next poll retries */ }
+}
+async function runSweep(){
+  const el = document.getElementById('sweep-result');
+  el.textContent = 'running...';
+  const r = await fetch('{% url "run_verification_sweep" %}', {
+    method:'POST', headers:{'X-CSRFToken': csrfToken()}
+  });
+  const d = await r.json();
+  el.textContent = d.count + ' session(s) actioned.';
+  poll();
+}
+poll();
+setInterval(poll, 5000);
+</script>
+{% endblock %}

@@ -33,6 +33,10 @@ Built to accompany a report on implementing ZTNA on a Windows network, following
 | Ops hygiene | `/health` + `/ready` endpoints, graceful shutdown/drain, config preflight validation before binding a port, structured JSON logs with request-id correlation, audit-log backup/restore with a manifest | `common/preflight.py`, `common/obs.py`, `tools/backup_audit_log.py` |
 | Repo hygiene / CI | MIT license; GitHub Actions running the suite on Windows + Linux across Python 3.10/3.12, dependency CVE scanning, and a guard against committing key material again (motivated by a real past leak, now inert since the CA was regenerated) | `.github/workflows/ci.yml`, `tools/check_no_secrets.py` |
 | Automated proof | **52** integration tests exercising all four services end-to-end over real HTTPS | `tests/test_ztna.py`; `docs/TEST_RESULTS_HARDENED.md` |
+| Context-aware risk scoring | Composite 0-100 score from device trust + client-reported network context + recent auth failures + resource sensitivity; PDP gained an optional, backward-compatible `risk_score` check | `common/risk_engine.py`, `common/network_context.py`; `pdp/policy_engine.py` |
+| Continuous verification | Every Gateway request re-scores risk and auto-revokes on CRITICAL; an opt-in periodic sweep additionally catches a device revoked *between* requests | `gateway/gateway_server.py`, `common/continuous_verifier.py` |
+| Safe security-event simulation | Brute-force login, high-risk access, and abnormal-activity-burst scenarios exercised against the project's own demo accounts only — real code paths, no real network traffic | `common/security_simulation.py` |
+| Django management/control plane | Dashboard, devices, sessions, network context, risk, activity/audit, policy editing, security simulations — reads/writes the same shared backend the rest of the project uses, alongside the existing `admin/admin_server.py` portal | `controlplane/`, `controlplane_site/`, `manage.py`; `docs/CONTROL_PLANE.md` |
 
 ## Known limitations — current, code-verified state
 
@@ -45,6 +49,13 @@ The repo names these explicitly rather than burying them (see `docs/HARDENING.md
 5. **HTTP-only backend proxying** — no TCP-level (SSH/RDP/DB) resource brokering, which a full commercial ZTNA product would also cover.
 
 Each is a legitimate, citable "future work" item.
+
+**Also see `docs/CONTROL_PLANE.md`** for the honest limitations specific
+to this pass's own additions (network type is client self-reported,
+exactly like the original posture score before hardware attestation;
+risk scoring is a rule-based heuristic, not a trained model; the
+periodic verification sweep only runs when triggered, nothing starts it
+automatically).
 
 ## Architecture
 
@@ -70,6 +81,11 @@ tools/      Admin CLIs: revoke_token.py, verify_audit_log.py,
 deploy/     Reverse-proxy configs (nginx/Caddy) + HA deployment notes
 docs/       Architecture, hardening writeup, Windows setup, multi-host
             lab guide, evaluation results, changelog
+controlplane/       Django app: dashboard, devices, sessions, network
+                    context, risk, activity/audit, policy editing,
+                    security simulations
+controlplane_site/  Django project settings/urls -- see manage.py and
+                    docs/CONTROL_PLANE.md
 ```
 
 Request flow: **agent → IdP (auth + MFA + rate-limit check) → PDP (ABAC decision) → Gateway (mTLS enforcement + revocation check) → resource**, with every decision logged to the hash-chained audit trail.
@@ -84,6 +100,11 @@ Deliberately minimal — everything else (HTTP server, TLS/CA, hashing, TOTP, ra
 - `psutil` — process listing for the device-posture antivirus check
 - `cryptography` — RSA keypairs for JWT signing, internal CA, device attestation
 - `ldap3` — optional, only needed if `ZTNA_AUTH_BACKEND=ldap` is actually selected
+- `Django` — the one deliberate exception to "stdlib only" above, needed
+  solely by the control plane (`controlplane/`, `controlplane_site/`,
+  `manage.py`). Nothing in `idp/`, `pdp/`, `gateway/`, `resources/`, or
+  `common/` imports it — every core service still runs with zero new
+  dependencies if you never start the control plane.
 
 ## Quickstart (Windows)
 
@@ -132,8 +153,22 @@ Full walkthrough (Windows Firewall segmentation, mTLS, wiring a real authenticat
 ## Running the tests
 
 ```
-python -m unittest tests.test_ztna -v
+python -m unittest tests.test_ztna -v          # original 117 (52 -> 117 across passes), +8 skipped
+python -m unittest tests.test_control_plane -v  # 22 new, isolated unit tests for this pass
+python -m unittest discover -s tests -v         # both together (139) -- what CI runs
 ```
+
+## Context-aware control plane
+
+```
+python manage.py migrate
+python manage.py createsuperuser        # separate operator login from
+                                         # idp/users_db.py's demo accounts
+python manage.py runserver 127.0.0.1:9300
+```
+
+Full writeup, architecture diagram, and honest limitations:
+`docs/CONTROL_PLANE.md`.
 
 ## Admin / verification tools
 

@@ -1,0 +1,83 @@
+{% load static %}<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>{% block title %}PyZTNA Control Plane{% endblock %}</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root{
+    --bg:#0b0f14; --panel:#121821; --panel2:#161e29; --border:#243141;
+    --text:#dbe4ee; --muted:#82909f; --accent:#4da3ff; --good:#3ecf8e;
+    --warn:#f0b429; --bad:#f2555a; --crit:#ff2d55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;
+       background:var(--bg);color:var(--text);font-size:14px}
+  a{color:var(--accent);text-decoration:none}
+  .shell{display:flex;min-height:100vh}
+  nav.side{width:210px;flex:0 0 210px;background:var(--panel);border-right:1px solid var(--border);
+       padding:18px 0}
+  nav.side .brand{font-weight:700;font-size:15px;padding:0 18px 16px;color:var(--text);
+       border-bottom:1px solid var(--border);margin-bottom:10px}
+  nav.side .brand small{display:block;color:var(--muted);font-weight:400;font-size:11px;margin-top:3px}
+  nav.side a{display:block;padding:9px 18px;color:var(--muted);font-size:13px}
+  nav.side a:hover{color:var(--text);background:var(--panel2)}
+  nav.side a.active{color:var(--accent);background:var(--panel2);border-left:2px solid var(--accent)}
+  main{flex:1;padding:22px 28px;max-width:1200px}
+  h1{font-size:19px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:12.5px;margin-bottom:18px}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:20px}
+  .card{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:14px 16px}
+  .card .n{font-size:24px;font-weight:700}
+  .card .l{color:var(--muted);font-size:11.5px;text-transform:uppercase;letter-spacing:.04em}
+  table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--border);
+       border-radius:8px;overflow:hidden;font-size:13px}
+  th,td{padding:8px 12px;text-align:left;border-bottom:1px solid var(--border)}
+  th{color:var(--muted);font-weight:600;font-size:11.5px;text-transform:uppercase;
+       letter-spacing:.03em;background:var(--panel2)}
+  tr:last-child td{border-bottom:none}
+  .badge{display:inline-block;padding:2px 8px;border-radius:20px;font-size:11px;font-weight:600}
+  .b-good{background:rgba(62,207,142,.15);color:var(--good)}
+  .b-warn{background:rgba(240,180,41,.15);color:var(--warn)}
+  .b-bad{background:rgba(242,85,90,.15);color:var(--bad)}
+  .b-crit{background:rgba(255,45,85,.18);color:var(--crit)}
+  .b-muted{background:rgba(130,144,159,.15);color:var(--muted)}
+  form.inline{display:inline}
+  button, .btn{background:var(--panel2);border:1px solid var(--border);color:var(--text);
+       padding:5px 11px;border-radius:6px;font-size:12.5px;cursor:pointer}
+  button:hover,.btn:hover{border-color:var(--accent);color:var(--accent)}
+  button.danger:hover{border-color:var(--bad);color:var(--bad)}
+  .panel{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:16px;margin-bottom:16px}
+  .msg{padding:8px 12px;border-radius:6px;margin-bottom:14px;font-size:13px}
+  .msg.error{background:rgba(242,85,90,.12);color:var(--bad);border:1px solid rgba(242,85,90,.3)}
+  select,input[type=text],input[type=number],input[type=password]{
+       background:var(--bg);border:1px solid var(--border);color:var(--text);
+       padding:6px 8px;border-radius:6px;font-size:13px}
+  label{color:var(--muted);font-size:12px;display:block;margin:8px 0 3px}
+  code{background:var(--panel2);padding:1px 5px;border-radius:4px;font-size:12px}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+</style>
+</head>
+<body>
+<div class="shell">
+  {% if user.is_authenticated %}
+  <nav class="side">
+    <div class="brand">PyZTNA<br>Control Plane<small>context-aware ZTNA</small></div>
+    <a href="{% url 'dashboard' %}" class="{% if request.resolver_match.url_name == 'dashboard' %}active{% endif %}">Dashboard</a>
+    <a href="{% url 'devices' %}" class="{% if request.resolver_match.url_name == 'devices' %}active{% endif %}">Devices</a>
+    <a href="{% url 'sessions' %}" class="{% if request.resolver_match.url_name == 'sessions' %}active{% endif %}">Sessions</a>
+    <a href="{% url 'network' %}" class="{% if request.resolver_match.url_name == 'network' %}active{% endif %}">Network Context</a>
+    <a href="{% url 'risk' %}" class="{% if request.resolver_match.url_name == 'risk' %}active{% endif %}">Risk</a>
+    <a href="{% url 'activity' %}" class="{% if request.resolver_match.url_name == 'activity' %}active{% endif %}">Activity / Audit</a>
+    <a href="{% url 'policies' %}" class="{% if request.resolver_match.url_name == 'policies' %}active{% endif %}">Access Policies</a>
+    <a href="{% url 'simulations' %}" class="{% if request.resolver_match.url_name == 'simulations' %}active{% endif %}">Security Simulation</a>
+    <a href="{% url 'config' %}" class="{% if request.resolver_match.url_name == 'config' %}active{% endif %}">Config</a>
+    <a href="{% url 'logout' %}" style="margin-top:14px;border-top:1px solid var(--border);padding-top:14px">Log out ({{ user.get_username }})</a>
+  </nav>
+  {% endif %}
+  <main>
+    {% block content %}{% endblock %}
+  </main>
+</div>
+</body>
+</html>

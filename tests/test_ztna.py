@@ -1380,7 +1380,8 @@ class TestBootIntegrity(unittest.TestCase):
     def test_pdp_boot_integrity_denials(self):
         """Denied on its own -- regardless of the (high) posture score."""
         from pdp import policy_engine as pe
-        original = dict(pe._policy_cache)
+        with open(pe.POLICIES_FILE, "r", encoding="utf-8") as f:
+            original_text = f.read()
         cases = {
             "mismatch": "boot_integrity_mismatch",
             "invalid_signature": "boot_integrity_invalid",
@@ -1388,14 +1389,27 @@ class TestBootIntegrity(unittest.TestCase):
             None: "boot_integrity_required",
         }
         try:
-            pe._policy_cache["finance-app"] = {
-                **original["finance-app"], "require_boot_integrity": True}
+            # Through the real file + reload_policies(), not a direct
+            # _policy_cache mutation -- pdp/policy_engine.py's
+            # _reload_if_file_changed() (control-plane pass) means ANY
+            # process noticing pdp/policies.json's mtime move reloads
+            # from disk, which would otherwise silently clobber an
+            # in-process-only cache edit made without touching the file.
+            # Going through the file is also simply what a real policy
+            # change looks like -- see docs/CONTROL_PLANE.md.
+            data = json.loads(original_text)
+            data["resources"]["finance-app"]["require_boot_integrity"] = True
+            with open(pe.POLICIES_FILE, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+            pe.reload_policies()
             for value, expected_reason in cases.items():
                 allow, reason = pe.evaluate(self._pdp_claims(value), "finance-app")
                 self.assertFalse(allow, f"boot_integrity={value!r} must deny")
                 self.assertEqual(reason, expected_reason)
         finally:
-            pe._policy_cache = original
+            with open(pe.POLICIES_FILE, "w", encoding="utf-8") as f:
+                f.write(original_text)
+            pe.reload_policies()
 
 
 class TestSignedPosture(unittest.TestCase):
@@ -2042,6 +2056,310 @@ class TestAdminPortal(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         r = self._portal("GET", "/api/alerts", token=token)
         self.assertEqual(r.json()["alerts"], [])
+
+
+
+# ---------------------------------------------------------------------------
+# Control-plane pass: network context, risk engine, continuous verification,
+# session view, and security simulation (see docs/CONTROL_PLANE.md). Added
+# at the end of this file per the module docstring's own convention for
+# extending the suite. Uses the SAME running services (IdP/Gateway) as
+# every class above; unit-style pieces (risk math, classification) don't
+# need a live service and are marked as such.
+# ---------------------------------------------------------------------------
+
+class TestNetworkContextAndRiskIntegration(unittest.TestCase):
+    """Real HTTP against the live Gateway: report context, then confirm a
+    low-trust device on a risky network actually gets denied by
+    pdp.policy_engine.evaluate()'s new risk_score check -- not just that
+    the risk math produces a number, but that the number changes what the
+    Gateway does."""
+
+    def test_context_report_requires_bearer_token(self):
+        r = requests.post(f"{GATEWAY_URL}/context", json={"network_type": "lan"},
+                          verify=CA_CERT_PATH, timeout=5)
+        self.assertEqual(r.status_code, 401)
+
+    def test_context_report_accepted_with_valid_token_and_visible_to_risk_engine(self):
+        device_id = f"ctx-dev-{id(self)}"
+        r = login("alice", "Intern#2026", 90, device_id=device_id)
+        self.assertEqual(r.status_code, 200)
+        token = r.json()["access_token"]
+
+        r = requests.post(f"{GATEWAY_URL}/context",
+                          headers={"Authorization": f"Bearer {token}"},
+                          json={"network_type": "wifi_public", "interface": "wlan0"},
+                          verify=CA_CERT_PATH, timeout=5)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["context"]["network_type"], "wifi_public")
+
+        from common import network_context
+        stored = network_context.get_context(device_id)
+        self.assertIsNotNone(stored)
+        self.assertEqual(stored["network_type"], "wifi_public")
+
+    def test_low_trust_device_on_risky_network_denied_by_max_risk_score_policy(self):
+        """End-to-end: set a tight max_risk_score on docs-app (written to
+        the real pdp/policies.json, exactly as the admin portal / Django
+        control plane do it -- NOT by poking this test process's own
+        _policy_cache, which the Gateway subprocess never sees), report a
+        risky network context for the device, then confirm the Gateway's
+        real /access call is denied for risk -- proving the wiring in
+        gateway/gateway_server.py (compute risk -> pass to evaluate())
+        actually runs on the request path, not just in isolation, AND that
+        a policy file change made by one process reaches the Gateway
+        process enforcing it (see pdp/policy_engine.py's
+        _reload_if_file_changed)."""
+        from common.config import POLICIES_FILE
+        with open(POLICIES_FILE, "r", encoding="utf-8") as f:
+            original_text = f.read()
+        try:
+            data = json.loads(original_text)
+            data["resources"]["docs-app"]["max_risk_score"] = 5  # near-impossible to stay under
+            with open(POLICIES_FILE, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+
+            device_id = f"risk-dev-{id(self)}"
+            r = login("alice", "Intern#2026", 55, device_id=device_id)
+            self.assertEqual(r.status_code, 200)
+            token = r.json()["access_token"]
+
+            requests.post(f"{GATEWAY_URL}/context",
+                         headers={"Authorization": f"Bearer {token}"},
+                         json={"network_type": "tor_or_proxy"},
+                         verify=CA_CERT_PATH, timeout=5)
+
+            r = access("docs-app", token)
+            self.assertEqual(r.status_code, 403)
+            self.assertIn("risk_threshold_exceeded", r.json().get("reason", ""))
+        finally:
+            with open(POLICIES_FILE, "w", encoding="utf-8") as f:
+                f.write(original_text)
+
+
+class TestRiskEngineUnit(unittest.TestCase):
+    """Pure function tests -- no live services needed."""
+
+    def setUp(self):
+        from common.storage import MemoryBackend, set_backend, reset_backend
+        set_backend(MemoryBackend())
+        self.addCleanup(reset_backend)
+
+    def test_classify_risk_known_and_unknown_types(self):
+        from common import network_context
+        self.assertEqual(network_context.classify_risk("lan"), 0)
+        self.assertGreater(network_context.classify_risk("wifi_public"),
+                           network_context.classify_risk("lan"))
+        self.assertEqual(network_context.classify_risk("totally-made-up"),
+                         network_context.classify_risk("unknown"))
+
+    def test_record_context_logs_network_change_only_on_actual_change(self):
+        from common import network_context
+        from common.audit_log import read_events
+        network_context.record_context("dev-1", "lan")
+        network_context.record_context("dev-1", "lan")  # same type again
+        network_context.record_context("dev-1", "wifi_public")  # actual change
+        changes = [e for e in read_events()
+                  if e.get("event") == "network_change" and e.get("device_id") == "dev-1"]
+        self.assertEqual(len(changes), 2, "one for the first-ever report, one for the actual change")
+
+    def test_compute_risk_higher_for_low_trust_and_risky_network(self):
+        from common import risk_engine, network_context
+        network_context.record_context("dev-a", "lan")
+        network_context.record_context("dev-b", "tor_or_proxy")
+
+        good = risk_engine.compute_risk(
+            {"sub": "alice", "device_id": "dev-a", "device_trust_score": 95, "attested": True},
+            "docs-app", persist=False)
+        bad = risk_engine.compute_risk(
+            {"sub": "alice", "device_id": "dev-b", "device_trust_score": 10, "attested": False},
+            "docs-app", persist=False)
+        self.assertLess(good["score"], bad["score"])
+        self.assertEqual(good["level"], "low")
+        self.assertIn(bad["level"], ("high", "critical"))
+
+    def test_evaluate_backward_compatible_without_risk_score(self):
+        """The original two-argument call (used by every pre-existing test
+        in this file) must keep working unmodified."""
+        from pdp.policy_engine import evaluate
+        allow, reason = evaluate(
+            {"role": "intern", "device_trust_score": 60, "attested": False}, "docs-app")
+        self.assertTrue(allow)
+        self.assertEqual(reason, "policy_match")
+
+    def test_evaluate_denies_on_risk_threshold_when_configured(self):
+        from pdp import policy_engine
+        original = dict(policy_engine._policy_cache["docs-app"])
+        try:
+            policy_engine._policy_cache["docs-app"]["max_risk_score"] = 10
+            allow, reason = policy_engine.evaluate(
+                {"role": "intern", "device_trust_score": 60, "attested": False},
+                "docs-app", risk_score=50)
+            self.assertFalse(allow)
+            self.assertIn("risk_threshold_exceeded", reason)
+        finally:
+            policy_engine._policy_cache["docs-app"] = original
+
+
+class TestDeviceContextUnit(unittest.TestCase):
+    def setUp(self):
+        from common.storage import MemoryBackend, set_backend, reset_backend
+        set_backend(MemoryBackend())
+        self.addCleanup(reset_backend)
+        from idp import device_registry
+        device_registry.reset_for_tests()
+
+    def test_touch_device_activity_updates_enrolled_device(self):
+        from idp import device_registry
+        device_registry.register_device("dev-touch", _fake_pem(), hardware_backed=False)
+        device_registry.touch_device_activity("dev-touch", ip_address="10.0.0.5",
+                                               network_type="lan", username="alice")
+        record = device_registry.get_device("dev-touch")
+        self.assertEqual(record["current_ip"], "10.0.0.5")
+        self.assertEqual(record["current_user"], "alice")
+        self.assertIsNotNone(record["last_seen"])
+
+    def test_touch_device_activity_noop_for_unenrolled_device(self):
+        from idp import device_registry
+        # Must not raise and must not create a phantom registry entry.
+        device_registry.touch_device_activity("never-enrolled", ip_address="1.2.3.4")
+        self.assertIsNone(device_registry.get_device("never-enrolled"))
+
+    def test_trust_state_mapping(self):
+        from idp import device_registry
+        device_registry.register_device("dev-ts", _fake_pem(), hardware_backed=False)
+        record = device_registry.get_device("dev-ts")
+        self.assertEqual(device_registry.trust_state_for(record), device_registry.TRUST_STATE_UNTRUSTED)
+        device_registry.approve_device("dev-ts")
+        self.assertEqual(device_registry.trust_state_for(device_registry.get_device("dev-ts")),
+                         device_registry.TRUST_STATE_TRUSTED)
+        device_registry.revoke_device("dev-ts")
+        self.assertEqual(device_registry.trust_state_for(device_registry.get_device("dev-ts")),
+                         device_registry.TRUST_STATE_REVOKED)
+        self.assertEqual(device_registry.trust_state_for(None), device_registry.TRUST_STATE_UNKNOWN)
+
+
+class TestContinuousVerificationUnit(unittest.TestCase):
+    def setUp(self):
+        from common.storage import MemoryBackend, set_backend, reset_backend
+        set_backend(MemoryBackend())
+        self.addCleanup(reset_backend)
+        from idp import device_registry
+        from common import token_store, revocation
+        device_registry.reset_for_tests()
+        token_store.reset_for_tests()
+        revocation.reset_for_tests()
+
+    def test_sweep_revokes_session_of_a_device_revoked_after_issuance(self):
+        from idp import device_registry
+        from common import token_store, revocation, continuous_verifier
+
+        device_registry.register_device("dev-sweep", _fake_pem(), hardware_backed=False)
+        device_registry.approve_device("dev-sweep")
+        token_store.record_issued("jti-sweep", "bob", time.time() + 3600, device_id="dev-sweep")
+
+        self.assertFalse(revocation.is_revoked("jti-sweep"))
+        device_registry.revoke_device("dev-sweep", reason="stolen")
+        actions = continuous_verifier.sweep_once()
+
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0]["reason"], "device_revoked_since_issuance")
+        self.assertTrue(revocation.is_revoked("jti-sweep"))
+
+    def test_sweep_no_action_for_healthy_session(self):
+        from idp import device_registry
+        from common import token_store, continuous_verifier
+
+        device_registry.register_device("dev-healthy", _fake_pem(), hardware_backed=False)
+        device_registry.approve_device("dev-healthy")
+        token_store.record_issued("jti-healthy", "carol", time.time() + 3600, device_id="dev-healthy")
+
+        actions = continuous_verifier.sweep_once()
+        self.assertEqual(actions, [])
+
+
+class TestSessionViewUnit(unittest.TestCase):
+    def setUp(self):
+        from common.storage import MemoryBackend, set_backend, reset_backend
+        set_backend(MemoryBackend())
+        self.addCleanup(reset_backend)
+        from common import token_store, revocation
+        token_store.reset_for_tests()
+        revocation.reset_for_tests()
+
+    def test_list_active_sessions_and_revoke(self):
+        from common import token_store, session_view, revocation
+        token_store.record_issued("jti-view-1", "bob", time.time() + 3600, device_id="dev-1")
+        sessions = session_view.list_active_sessions()
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0]["username"], "bob")
+        self.assertFalse(sessions[0]["revoked"])
+
+        session_view.revoke_session("jti-view-1", actor="test-admin")
+        self.assertTrue(revocation.is_revoked("jti-view-1"))
+        sessions = session_view.list_active_sessions()
+        self.assertTrue(sessions[0]["revoked"])
+
+    def test_revoke_all_for_user(self):
+        from common import token_store, session_view, revocation
+        token_store.record_issued("jti-a", "carol", time.time() + 3600, device_id="dev-a")
+        token_store.record_issued("jti-b", "carol", time.time() + 3600, device_id="dev-b")
+        count = session_view.revoke_all_for_user("carol", actor="test-admin")
+        self.assertEqual(count, 2)
+        self.assertTrue(revocation.is_revoked("jti-a"))
+        self.assertTrue(revocation.is_revoked("jti-b"))
+
+
+class TestSecuritySimulationUnit(unittest.TestCase):
+    def setUp(self):
+        from common.storage import MemoryBackend, set_backend, reset_backend
+        set_backend(MemoryBackend())
+        self.addCleanup(reset_backend)
+
+    def test_rejects_non_demo_username(self):
+        from common import security_simulation
+        with self.assertRaises(security_simulation.SimulationError):
+            security_simulation.simulate_brute_force_login("not_a_demo_user")
+
+    def test_brute_force_simulation_locks_account_via_real_rate_limiter(self):
+        from common import security_simulation, rate_limiter
+        result = security_simulation.simulate_brute_force_login("alice", attempts=6)
+        self.assertTrue(result["locked_out"])
+        locked, _ = rate_limiter.is_locked_out("alice")
+        self.assertTrue(locked)
+
+    def test_high_risk_access_simulation_produces_denial_when_capped(self):
+        from common import security_simulation
+        from pdp import policy_engine
+        original = dict(policy_engine._policy_cache["finance-app"])
+        try:
+            policy_engine._policy_cache["finance-app"]["max_risk_score"] = 5
+            result = security_simulation.simulate_high_risk_access_attempt(
+                "bob", "sim-dev-hr", "finance-app", network_type="tor_or_proxy",
+                device_trust_score=10)
+            self.assertEqual(result["policy_decision"], "deny")
+            self.assertEqual(result["response"], "ACCESS_DENIED")
+        finally:
+            policy_engine._policy_cache["finance-app"] = original
+
+    def test_abnormal_burst_simulation_flags_and_revokes(self):
+        from common import security_simulation, token_store, revocation
+        token_store.reset_for_tests()
+        revocation.reset_for_tests()
+        token_store.record_issued("jti-burst", "admin", time.time() + 3600, device_id="sim-dev-burst")
+        result = security_simulation.simulate_abnormal_activity_burst(
+            "admin", "sim-dev-burst", "docs-app", request_count=25)
+        self.assertTrue(result["flagged"])
+        self.assertTrue(revocation.is_revoked("jti-burst"))
+
+
+def _fake_pem():
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.hazmat.primitives import serialization
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return key.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    ).decode()
 
 
 if __name__ == "__main__":

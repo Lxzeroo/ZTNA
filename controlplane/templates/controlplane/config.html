@@ -1,0 +1,18 @@
+{% extends "controlplane/base.html" %}
+{% block content %}
+<h1>Config</h1>
+<div class="sub">Read-only summary of the running configuration (common/config.py). Change via
+environment variables and restart the relevant service(s) -- this page does not write config.</div>
+
+<div class="panel">
+  <strong>State backend</strong>
+  {% if backend_ok %}<span class="badge b-good">healthy</span>{% else %}<span class="badge b-bad">unhealthy</span>{% endif %}
+  <div class="sub" style="display:block;margin-top:4px">{{ backend_detail }}</div>
+</div>
+
+<table>
+{% for k, v in settings.items %}
+<tr><td style="width:280px;color:var(--muted)">{{ k }}</td><td class="mono">{{ v }}</td></tr>
+{% endfor %}
+</table>
+{% endblock %}

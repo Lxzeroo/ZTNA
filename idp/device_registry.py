@@ -222,6 +222,66 @@ def get_device(device_id: str):
     return get_backend().get(NAMESPACE, device_id)
 
 
+# --- device context (control-plane pass, see docs/CONTROL_PLANE.md) -------
+# Additive fields on the SAME record register_device() already creates --
+# deliberately not a second table, so the control plane's "Devices" page
+# reads one record per device instead of joining two stores that could
+# drift apart. touch_device_activity() is best-effort: called from the
+# Gateway on every /access and /context request, it silently no-ops for a
+# device_id that was never enrolled (an unattested login can still carry
+# a device_id claim) rather than fabricating a registry entry for it --
+# only register_device() (enrollment) creates rows here.
+
+TRUST_STATE_TRUSTED = "trusted"
+TRUST_STATE_UNTRUSTED = "untrusted"
+TRUST_STATE_UNKNOWN = "unknown"
+TRUST_STATE_REVOKED = "revoked"
+
+
+def trust_state_for(record: dict) -> str:
+    """Derive a coarse trust-state label from a device record, for display.
+    Distinct from the fine-grained device_trust_score carried on tokens --
+    this reflects the device's STANDING (enrollment/approval/revocation),
+    not the freshness of one login's posture report."""
+    if not record:
+        return TRUST_STATE_UNKNOWN
+    status = record.get("status")
+    if status == STATUS_REVOKED:
+        return TRUST_STATE_REVOKED
+    if status == STATUS_APPROVED:
+        return TRUST_STATE_TRUSTED
+    if status == STATUS_PENDING:
+        return TRUST_STATE_UNTRUSTED
+    return TRUST_STATE_UNKNOWN
+
+
+def touch_device_activity(device_id: str, ip_address: str = None,
+                           network_type: str = None, username: str = None,
+                           device_name: str = None, os_name: str = None) -> None:
+    """Update last-seen/last-known-context fields on an enrolled device's
+    record. No-op for a device_id with no registry entry (see docstring
+    above) -- returns without error either way, since callers (the
+    request path) must never fail a request because bookkeeping had
+    nowhere to write."""
+    store = get_backend()
+    with _lock:
+        record = store.get(NAMESPACE, device_id)
+        if not record:
+            return
+        record["last_seen"] = time.time()
+        if ip_address is not None:
+            record["current_ip"] = ip_address
+        if network_type is not None:
+            record["network_type"] = network_type
+        if username is not None:
+            record["current_user"] = username
+        if device_name is not None:
+            record["device_name"] = device_name
+        if os_name is not None:
+            record["os"] = os_name
+        store.set(NAMESPACE, device_id, record)
+
+
 def list_devices() -> dict:
     return get_backend().all(NAMESPACE)
 

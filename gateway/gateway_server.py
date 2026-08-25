@@ -40,6 +40,9 @@ from common.tls_utils import build_client_ssl_context
 from common import revocation, obs, token_binding
 from common.token_binding import ProofError
 from pdp.policy_engine import evaluate
+from common import network_context, risk_engine
+from common.config import AUTO_REVOKE_ON_CRITICAL_RISK
+from idp import device_registry
 
 # Built once at import time: the Gateway's own mTLS client identity for
 # calling docs-app/finance-app, and a no-client-cert context for any
@@ -72,11 +75,52 @@ def _proxy_to_backend(resource: dict, method: str = "GET"):
 class GatewayHandler(JSONRequestHandler):
     routes = {
         ("GET", "/access/{resource}"): "handle_access",
+        ("POST", "/context"): "handle_context_report",
         ("GET", "/health"): "handle_health",
     }
 
     def handle_health(self, params, body):
         return 200, {"status": "ok", "service": "gateway"}
+
+    def handle_context_report(self, params, body):
+        """Context-awareness revision (see docs/CONTROL_PLANE.md).
+
+        A device/agent posts its current network context here, bearing the
+        same access token it uses against /access -- this is authenticated
+        the identical way (verify_token + revocation check), just without a
+        policy-engine call, since reporting context is not "accessing a
+        resource". Requiring a valid token, rather than leaving this open,
+        keeps an unauthenticated caller from writing arbitrary rows into
+        another device's network-context history.
+        """
+        client_ip = self.client_address[0]
+        auth_header = self.headers.get("Authorization", "")
+        if not auth_header.startswith("Bearer "):
+            return 401, {"error": "missing_bearer_token"}
+        token = auth_header[len("Bearer "):].strip()
+        try:
+            claims = verify_token(token)
+        except TokenError as e:
+            return 401, {"error": str(e)}
+        if revocation.is_revoked(claims.get("jti")):
+            return 401, {"error": "token_revoked"}
+
+        device_id = claims.get("device_id") or body.get("device_id")
+        if not device_id:
+            return 400, {"error": "device_id_required"}
+
+        network_type = body.get("network_type", "unknown")
+        record = network_context.record_context(
+            device_id=device_id, network_type=network_type,
+            interface=body.get("interface"), ip_address=body.get("ip_address") or client_ip,
+            username=claims.get("sub"),
+        )
+        device_registry.touch_device_activity(
+            device_id, ip_address=record["ip_address"], network_type=network_type,
+            username=claims.get("sub"), device_name=body.get("device_name"),
+            os_name=body.get("os"),
+        )
+        return 200, {"status": "recorded", "context": record}
 
     def handle_access(self, params, body):
         resource_name = params["resource"]
@@ -127,7 +171,20 @@ class GatewayHandler(JSONRequestHandler):
                              "detail": "This token is bound to a device key; a valid "
                                        "X-Device-Proof header is required."}
 
-        allow, reason = evaluate(claims, resource_name)
+        # Context-aware continuous verification (control-plane pass): compute
+        # a composite risk score from device trust + this device's most
+        # recently reported network context + recent auth trouble +
+        # resource sensitivity, and hand it to evaluate() as one more
+        # policy dimension (pdp/policies.json's optional max_risk_score).
+        # A resource with no max_risk_score set is completely unaffected --
+        # this is additive, not a parallel authorization system.
+        from pdp.policy_engine import describe_policy
+        resource_policy = describe_policy(resource_name)
+        assessment = risk_engine.compute_risk(claims, resource_name, resource_policy)
+        device_registry.touch_device_activity(
+            claims.get("device_id"), ip_address=client_ip, username=claims.get("sub"))
+
+        allow, reason = evaluate(claims, resource_name, risk_score=assessment["score"])
 
         log_event(
             event="access", resource=resource_name, source_ip=client_ip,
@@ -137,8 +194,22 @@ class GatewayHandler(JSONRequestHandler):
             device_trust_score=claims.get("device_trust_score"),
             boot_integrity=claims.get("boot_integrity"),
             posture_verified=claims.get("posture_verified"),
+            risk_score=assessment["score"], risk_level=assessment["level"],
             correlation_id=obs.get_correlation_id(),
         )
+
+        # Continuous verification's per-request half: a CRITICAL score kills
+        # the token immediately, not just this one request -- so a caller
+        # that somehow got past this decision (e.g. a resource with no
+        # max_risk_score configured) still can't keep using a token whose
+        # risk has crossed the hard ceiling. Toggle:
+        # ZTNA_AUTO_REVOKE_ON_CRITICAL_RISK.
+        if AUTO_REVOKE_ON_CRITICAL_RISK and assessment["level"] == risk_engine.LEVEL_CRITICAL:
+            revocation.revoke(claims.get("jti"), reason="risk_threshold_exceeded")
+            log_event(event="admin_action", action="auto_revoke", decision="allow",
+                      actor="gateway_continuous_verification", target_jti=claims.get("jti"),
+                      username=claims.get("sub"), device_id=claims.get("device_id"),
+                      reason="risk_threshold_exceeded", risk_score=assessment["score"])
 
         if not allow:
             # Step-up is a denial the client can actually DO something about,

@@ -28,6 +28,7 @@ from common.config import (RESOURCES, ROLE_LEVELS, POLICIES_FILE, STEP_UP_ENABLE
 _lock = threading.Lock()
 _policy_cache = {}
 _business_hours_cache = (0, 24)
+_loaded_mtime = None
 
 
 def _load_policies_from_disk() -> dict:
@@ -56,10 +57,36 @@ def _load_policies_from_disk() -> dict:
 
 def reload_policies() -> None:
     """Re-read pdp/policies.json from disk. Call this after editing the
-    file to apply changes without restarting the Gateway process."""
-    global _policy_cache, _business_hours_cache
+    file to apply changes without restarting the process."""
+    global _policy_cache, _business_hours_cache, _loaded_mtime
     with _lock:
         _policy_cache, _business_hours_cache = _load_policies_from_disk()
+        try:
+            _loaded_mtime = os.path.getmtime(POLICIES_FILE)
+        except OSError:
+            _loaded_mtime = None
+
+
+def _reload_if_file_changed() -> None:
+    """Cross-process reload (control-plane pass; see docs/CONTROL_PLANE.md).
+
+    The original design (explicit reload_policies() only) has a gap this
+    revision closes: reload_policies() only ever updates the CALLING
+    process's own in-memory _policy_cache. admin/admin_server.py's "reload
+    policy" action and the Django control plane's policy editor both run
+    in their OWN process -- neither one is the Gateway process actually
+    enforcing policy on live traffic, so calling reload_policies() there
+    changed nothing the Gateway would act on. A cheap mtime check (one
+    stat() call) at the top of evaluate() means whichever process
+    actually enforces policy notices the file changed and picks it up on
+    its very next decision, regardless of which OTHER process wrote it.
+    """
+    try:
+        current_mtime = os.path.getmtime(POLICIES_FILE)
+    except OSError:
+        return
+    if current_mtime != _loaded_mtime:
+        reload_policies()
 
 
 reload_policies()  # populate on first import
@@ -73,14 +100,25 @@ def _within_business_hours() -> bool:
     return start <= hour < end
 
 
-def evaluate(claims: dict, resource_name: str) -> tuple:
+def evaluate(claims: dict, resource_name: str, risk_score: float = None) -> tuple:
     """Return (allow: bool, reason: str).
 
     `reason` is always populated (even on allow) so the gateway can write a
     single structured audit line without extra branching, and so a denial
     can be explained precisely -- which specific policy dimension failed --
     rather than a generic "access denied".
+
+    `risk_score` (control-plane pass, see common/risk_engine.py): optional
+    composite 0-100 score for THIS request. Backward compatible by design
+    -- omitted (None, the default), it changes nothing, which is exactly
+    why every one of this project's original 52 tests calling
+    evaluate(claims, resource) two-arg still passes unmodified. When
+    supplied and the resource's policy sets `max_risk_score`, a score
+    above that threshold is its own independent deny point, checked last
+    (every other, cheaper-to-explain dimension gets to produce a more
+    specific reason first).
     """
+    _reload_if_file_changed()
     with _lock:
         resource = _policy_cache.get(resource_name)
 
@@ -180,6 +218,13 @@ def evaluate(claims: dict, resource_name: str) -> tuple:
     if resource.get("business_hours_only") and not _within_business_hours():
         return False, "outside_business_hours"
 
+    max_risk = resource.get("max_risk_score")
+    if max_risk is not None and risk_score is not None and risk_score > max_risk:
+        return False, (
+            f"risk_threshold_exceeded (score={risk_score}, "
+            f"max={max_risk})"
+        )
+
     return True, "policy_match"
 
 
@@ -187,6 +232,7 @@ def describe_policy(resource_name: str) -> dict:
     """Expose the active (post-merge) policy for a resource -- used by the
     dashboard and by report generation so the report can cite the exact
     thresholds enforced, not just describe them in prose."""
+    _reload_if_file_changed()
     with _lock:
         return dict(_policy_cache.get(resource_name, {}))
 
@@ -194,5 +240,6 @@ def describe_policy(resource_name: str) -> dict:
 def list_resources() -> list:
     """All known resource names (merged cache keys) -- the admin portal's
     policy inventory iterates this."""
+    _reload_if_file_changed()
     with _lock:
         return sorted(_policy_cache.keys())
