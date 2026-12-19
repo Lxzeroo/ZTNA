@@ -13,6 +13,7 @@ import sys
 import time
 import webbrowser
 from collections import Counter, defaultdict
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from common.config import ACCESS_LOG_PATH, PROJECT_ROOT
@@ -180,7 +181,7 @@ def main():
         f.write(out)
 
     abs_path = os.path.abspath(OUT_PATH)
-    file_url = "file://" + abs_path.replace(os.sep, "/")
+    file_url = Path(abs_path).as_uri()
     print(f"Dashboard written to {abs_path} ({len(events)} events)")
     if events:
         print(f"Open it here: {file_url}")
